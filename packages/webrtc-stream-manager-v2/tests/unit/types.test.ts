@@ -32,8 +32,8 @@ describe('ConnectionError enum', () => {
     expect(ConnectionError.invalidAccessToken).toBe('invalidAccessToken');
   });
 
-  it('should contain exactly 8 members', () => {
-    expect(Object.values(ConnectionError)).toHaveLength(8);
+  it('should contain exactly 9 members', () => {
+    expect(Object.values(ConnectionError)).toHaveLength(9);
   });
 
   it('should have transcodingRequired member', () => {

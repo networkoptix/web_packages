@@ -21,6 +21,8 @@ export enum ConnectionError {
   mjpegDisabled = 'mjpegDisabled',
   invalidAccessToken = 'invalidAccessToken',
   transcodingRequired = 'transcodingRequired',
+  /** Connected, but the stream gives no media and the rebuilds ran out. */
+  noMedia = 'noMedia',
 }
 
 /** Delivery method for the WebRTC media transport. */
@@ -189,9 +191,16 @@ export type TimeStampMessage = (
   | { timestampMs: number }
 ) & { rtpTimestamp: number };
 
+/**
+ * Server stream change (codec change). Older servers send
+ * `{timestamp: -1, status: 301}`; 6.1.x sends `{deviceId, timestampMs, status: 301}`
+ * where `timestampMs` is the position of the codec change.
+ */
 export interface StreamChangeMessage {
-  timestamp: -1;
   status: 301;
+  deviceId?: string;
+  timestampMs?: number;
+  timestamp?: number;
 }
 
 /** @deprecated Use TimeStampMessage directly. This alias will be removed in a future version. */
@@ -289,6 +298,9 @@ export interface StateChangeEventDetail {
 /** Detail for stream-change events (server-initiated stream switch). */
 export interface StreamChangeEventDetail {
   stream: AvailableStreams;
+  /** Codec-change position from the server; only set when finite and > 0. */
+  timestampMs?: number;
+  deviceId?: string;
 }
 
 /** Detail for transcoding events (server signals transcoding is active). */

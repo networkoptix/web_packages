@@ -9,6 +9,12 @@ import {
 } from '../strategies/quality-monitor';
 import { withRetry, classifyError, backoffDelay, type RetryConfig } from '../strategies/retry-policy';
 import { linkSignal } from '../utils/abort-helpers';
+import { SeekTimestampGuard } from '../utils/seek-timestamp-guard';
+import { classifyStreamChange, type StreamChangeClass } from './stream-change-classifier';
+import { chooseCodecChangeTarget, type CodecChangeRule } from './codec-change-target';
+import { RoleSpanBudget, type BudgetRole } from './role-span-budget';
+import { DecodedFrameTracker, readInboundVideo, type PcMediaHealth } from './media-health';
+import { evaluateNoMedia, NO_FIRST_FRAME_RETRY_MS, type NoMediaVerdict } from './no-media-detector';
 import { extractPlayingCodecMime, isMseSupported } from '../utils/codecs';
 import { diagTracker } from '../utils/diag-tracker';
 import { resolveInitialStream, unsupportedCodecError } from '../utils/streams';
@@ -26,9 +32,62 @@ import {
   type StateChangeEventDetail,
   type MetadataEventDetail,
   type CannotDecryptMediaEventDetail,
+  type StreamChangeEventDetail,
 } from '../types';
 
 // ─── Config ─────────────────────────────────────────────────────────────────
+
+/** Who moved the position: the user, or the app re-syncing a camera to the timeline. */
+export type PositionOrigin = 'user' | 'resync';
+
+/** Why a role cannot play at a position. */
+export type TerminalCause = 'codecMismatch' | 'noMedia';
+
+/** A role that cannot play at `positionMs` until a user action. */
+export interface TerminalStateDetail {
+  role: BudgetRole;
+  cause: TerminalCause;
+  positionMs: number;
+}
+
+/** A handled `status:301` of one role. */
+export interface StreamChangeDetail {
+  role: BudgetRole;
+  cls: StreamChangeClass;
+  timestampMs?: number;
+}
+
+/** A no-media verdict on the role that is on screen. */
+export interface NoMediaDetail {
+  role: BudgetRole;
+  verdict: NoMediaVerdict;
+  /** Position the role's session opened at. */
+  sessionPositionMs: number;
+  /** The session's last accepted DC timestamp; null when it sent none. */
+  lastMediaTimestampMs: number | null;
+}
+
+/** Media health of both PCs and the pause state, for the no-media detector and its owners. */
+export interface MediaHealthSnapshot {
+  base: PcMediaHealth | null;
+  upgrade: PcMediaHealth | null;
+  /** The role whose events are forwarded. */
+  active: BudgetRole;
+  /** The role whose frame is on screen; null with no track. */
+  presenting: BudgetRole | null;
+  paused: boolean;
+  userPaused: boolean;
+  dataPaused: boolean;
+}
+
+/** A rebuild of one role after a `status:301`. */
+interface CodecChangeRebuild {
+  rule: CodecChangeRule;
+  /** Where the new session opens; the automatic resync never seeks it below this. */
+  positionMs: number;
+  /** performance.now() of the 301; a later user seek ends the rebuild's floor. */
+  startedAtMs: number;
+}
 
 export interface CameraConnectionConfig {
   /** Unique key for this camera (e.g. "systemId:cameraId"). */
@@ -111,6 +170,10 @@ interface CameraConnectionEventMap {
   /** The high-res upgrade failed and the connection fell back to the base
    *  stream, or high-res was requested while backing off from such a failure. */
   upgradefailed: undefined;
+  streamchange: StreamChangeDetail;
+  /** The visible base cannot play (detail), or a user action ended that (null). */
+  terminal: TerminalStateDetail | null;
+  nomedia: NoMediaDetail;
 }
 
 type CameraConnectionEvent = keyof CameraConnectionEventMap;
@@ -197,6 +260,20 @@ export class CameraConnection extends Disposable {
    *  below the 10s the consumer waits before declaring the connection established. */
   private static readonly SWAP_FIRST_FRAME_TIMEOUT_MS = 5_000;
 
+  // ── Low swap (CLOUD-18835) ─────────────────────────────────────────
+  /** Set while a Low switch waits for its rebuilt base; the upgrade stays on screen until then. */
+  private lowSwapAc: AbortController | null = null;
+  /** A hidden base is revealed at once only if it got RTP this recently, or connected this recently. */
+  private static readonly BASE_FIT_PACKET_WINDOW_MS = 3_000;
+  /** When the current base PC connected (performance.now()). */
+  private baseConnectedAt = 0;
+  /** When the current upgrade PC connected (performance.now()). */
+  private upgradeConnectedAt = 0;
+  /** Per PC: its inbound video counters, sampled every quality poll. */
+  private readonly mediaTrackers = new WeakMap<PeerConnectionWrapper, DecodedFrameTracker>();
+  /** Base PCs opened by a rebuild after a no-media verdict: they get the longer first-frame limit. */
+  private readonly noMediaRetrySessions = new WeakSet<PeerConnectionWrapper>();
+
   // ── Upgrade retry backoff (CLOUD-19053) ────────────────────────────
   /** Consecutive failed upgrades; cleared only by an upgrade that held HQ for UPGRADE_STABLE_MS. */
   private upgradeFailures = 0;
@@ -264,6 +341,23 @@ export class CameraConnection extends Disposable {
   private latestServerTimestampMs: number | undefined;
   /** Position each PC's stream opened at: a seek that arrives before its data channel opens is replayed then. */
   private readonly pcOpenedAtMs = new WeakMap<PeerConnectionWrapper, number>();
+  /** Per PC: drops DC timestamps the server sent before it handled our last seek, so they never become the resume point. */
+  private readonly seekGuards = new WeakMap<PeerConnectionWrapper, SeekTimestampGuard>();
+  /** Per PC: its last accepted DC timestamp and when it came (performance.now()). */
+  private readonly lastAcceptedTimestamps = new WeakMap<PeerConnectionWrapper, { timestampMs: number; atMs: number }>();
+  /** When the user last moved the position (performance.now()); null until then. */
+  private lastUserSeekAt: number | null = null;
+  /** When playback last resumed or the tab was shown again (performance.now()); null until then. */
+  private lastResumeAt: number | null = null;
+
+  // ── Codec change (status:301) ─────────────────────────────────────────
+  /** Bounds the automatic rebuilds of each role; a user action gives a new budget. */
+  private readonly roleBudget = new RoleSpanBudget();
+  /** PCs whose 301 was handled: G1a and G2 send one per video packet. */
+  private readonly handledStreamChanges = new WeakSet<PeerConnectionWrapper>();
+  /** The 301 rebuild that opened each PC. */
+  private readonly codecChangeSessions = new WeakMap<PeerConnectionWrapper, CodecChangeRebuild>();
+  private _terminalState: TerminalStateDetail | null = null;
 
   constructor(config: CameraConnectionConfig) {
     super();
@@ -327,6 +421,10 @@ export class CameraConnection extends Disposable {
 
     // 1-second quality polling (auto-cleared on dispose via Disposable).
     this.setInterval(() => { this.pollQuality().catch(() => {}); }, QUALITY_POLL_MS);
+    // A hidden tab decodes nothing: frames from before it is shown again prove nothing now.
+    document.addEventListener('visibilitychange', () => {
+      if (document.visibilityState === 'visible') this.lastResumeAt = performance.now();
+    }, { signal: this.signal });
   }
 
   // ── Public getters ────────────────────────────────────────────────────
@@ -400,6 +498,12 @@ export class CameraConnection extends Disposable {
       this.blockUnsupportedCodec(unsupported);
       return;
     }
+    // A hidden base that cannot play here keeps its budget: the Low switch shows that at once.
+    if (this._terminalState) {
+      this.resetRoleBudgets();
+    } else {
+      this.roleBudget.clear('upgrade');
+    }
     if (this._unsupportedCodec) {
       this._unsupportedCodec = null;
       this.baseStream =
@@ -452,6 +556,39 @@ export class CameraConnection extends Disposable {
     return this._state;
   }
 
+  /** Set while the visible base cannot play; a user seek, a target change or a live flip clears it. */
+  get terminalState(): TerminalStateDetail | null {
+    return this._terminalState;
+  }
+
+  /** The last sampled counters of each PC (null before its first sample) and the pause state. */
+  get mediaHealth(): MediaHealthSnapshot {
+    return {
+      base: this.healthOf(this.basePc),
+      upgrade: this.healthOf(this.upgradePc),
+      active: this._isUpgraded ? 'upgrade' : 'base',
+      presenting: this.presentingRole,
+      paused: this.isPaused,
+      userPaused: this._userPaused,
+      dataPaused: this._dataPaused,
+    };
+  }
+
+  /**
+   * Whether the no-media detector owns recovery for this camera: archive over
+   * SRTP, a decode counter on the PC on screen, and no terminal state. A PC not
+   * sampled yet, or with no RTP at all, is the detector's too: its first-frame
+   * limit judges it. Other stall recovery should then leave the camera alone.
+   */
+  noMediaDetectorActive(): boolean {
+    if (!this.currentPosition || this._deliveryMethod === 'mse' || this._terminalState) return false;
+    // A rebuilt base that is not on screen yet (deferred swap) is the session the detector judges next.
+    const pcw = this.presentingRole === 'upgrade' ? this.upgradePc : this.basePc;
+    if (!pcw) return false;
+    const health = this.healthOf(pcw);
+    return health === null || health.decodeCounter !== 'absent';
+  }
+
   // ── Public event API ──────────────────────────────────────────────────
 
   on(
@@ -490,6 +627,18 @@ export class CameraConnection extends Disposable {
   ): () => void;
   on(event: 'upgradefailed', listener: () => void): () => void;
   on(
+    event: 'streamchange',
+    listener: (detail: StreamChangeDetail) => void,
+  ): () => void;
+  on(
+    event: 'terminal',
+    listener: (detail: TerminalStateDetail | null) => void,
+  ): () => void;
+  on(
+    event: 'nomedia',
+    listener: (detail: NoMediaDetail) => void,
+  ): () => void;
+  on(
     event: CameraConnectionEvent,
     listener: (...args: never[]) => void,
   ): () => void {
@@ -513,6 +662,15 @@ export class CameraConnection extends Disposable {
     return this._isUpgraded ? this.upgradePc : this.basePc;
   }
 
+  /** The role whose track renders: the first one of the managed stream (a deferred swap keeps the old one first). */
+  private get presentingRole(): BudgetRole | null {
+    const shown = this.managedStream.getVideoTracks()[0];
+    if (!shown) return null;
+    if (this.upgradeMediaStream?.getVideoTracks().includes(shown)) return 'upgrade';
+    if (this.baseMediaStream?.getVideoTracks().includes(shown)) return 'base';
+    return null;
+  }
+
   /**
    * Start the upgrade connection. Only proceeds if:
    * - The upgrade stream is PRIMARY (upgrading to higher resolution)
@@ -533,8 +691,21 @@ export class CameraConnection extends Disposable {
     if (!this.config.availableStreams.includes(AvailableStreams.PRIMARY)) return;
     // Viewport-forced HIGH reaches here in Auto: never open a PRIMARY the server must transcode (CLOUD-19169).
     if (unsupportedCodecError(AvailableStreams.PRIMARY, this.config.mediaStreams)) return;
-    if (this._isUpgraded) return;
+    if (this._isUpgraded) {
+      // High is wanted again: a Low switch that waits for its base is dropped.
+      this.cancelLowSwap();
+      return;
+    }
     if (this.upgradeRetryAc) return;
+    // A codec change the upgrade could not get past, or a terminal base that its
+    // failure would rebuild: no upgrade here until a user action.
+    if (
+      this._terminalState ||
+      this.roleBudget.isTerminalAt('upgrade', this.latestServerTimestampMs ?? this.currentPosition)
+    ) {
+      this.emit('upgradefailed', undefined);
+      return;
+    }
     // A failed upgrade is not retried at once: callers re-request every RADASS
     // tick (manual HIGH, viewport-forced), which would flip HQ/LQ forever.
     // Reported, so an owner that just decided 'high' does not count it as HQ.
@@ -549,8 +720,34 @@ export class CameraConnection extends Disposable {
   /**
    * Tear down the upgrade connection and fall back to the base stream.
    * If the base stream has a track, a new `track` event is emitted immediately.
+   * In archive a hidden base is revealed only while it gets RTP; otherwise it is
+   * rebuilt once behind the upgrade, and a base that cannot play here goes
+   * terminal (CLOUD-18835).
    */
   releaseHighRes(): void {
+    if (this.disposed) return;
+    // A Low switch already waits for its rebuilt base.
+    if (this.lowSwapAc) return;
+    // Archive only: live reveals the base as today.
+    if (this._isUpgraded && this.currentPosition) {
+      const positionMs = this.latestServerTimestampMs ?? this.currentPosition;
+      // A hidden base that got a 301 before its first frame: show that now, not a new session.
+      if (this.roleBudget.isTerminalAt('base', positionMs)) {
+        this.disposeUpgradeInternal();
+        this.enterTerminal('base', positionMs, 'codecMismatch');
+        return;
+      }
+      // A paused base shows its frozen frame as today.
+      if (!this.isPaused && !this.isBaseFit()) {
+        this.rebuildBaseBehindUpgrade(positionMs);
+        return;
+      }
+    }
+    this.fallBackToBase();
+  }
+
+  /** Reveal the base and dispose the upgrade, with no base health check. */
+  private fallBackToBase(): void {
     if (this.disposed) return;
     // Low is now wanted: a failure while paused must not rebuild HQ on resume.
     this._needsUpgradeRebuild = false;
@@ -589,6 +786,78 @@ export class CameraConnection extends Disposable {
     }
   }
 
+  /** Whether the hidden base can show at once: a live track that got RTP lately, or a PC too new to judge. */
+  private isBaseFit(): boolean {
+    const pcw = this.basePc;
+    if (!pcw || !this.baseMediaStream?.getVideoTracks().some((t) => t.readyState === 'live')) {
+      return false;
+    }
+    const now = performance.now();
+    if (now - this.baseConnectedAt < CameraConnection.BASE_FIT_PACKET_WINDOW_MS) return true;
+    const lastPacketAt = this.healthOf(pcw)?.lastPacketAt ?? null;
+    return lastPacketAt !== null && now - lastPacketAt <= CameraConnection.BASE_FIT_PACKET_WINDOW_MS;
+  }
+
+  /**
+   * Rebuild an unfit hidden base once. The upgrade frame stays on screen until
+   * the new base paints ({@link awaitLowSwapFrame}), so the tile never shows a
+   * dead track.
+   */
+  private rebuildBaseBehindUpgrade(positionMs: number): void {
+    if (this.roleBudget.record('base', 'noMedia', positionMs, performance.now()) === 'terminal') {
+      this.disposeUpgradeInternal();
+      this.enterTerminal('base', positionMs, 'noMedia');
+      return;
+    }
+    this.lowSwapAc = new AbortController();
+    // Recovery, not a user action: open at the playback position, not the last user seek.
+    this.currentPosition = positionMs;
+    // A base reconnect in flight is the rebuild; it reads currentPosition on its next attempt.
+    if (this.baseRetryAc) return;
+    this.disposeBaseInternal();
+    // A rebuild after a no-media verdict: it gets the retry first-frame limit.
+    this.connectBase(undefined, true);
+  }
+
+  /**
+   * The base rebuilt for a Low switch shows on its first frame; a base that stays
+   * silent for the retry limit is terminal. The upgrade stays on screen meanwhile.
+   */
+  private awaitLowSwapFrame(track: MediaStreamTrack, pcw: PeerConnectionWrapper): void {
+    const ac = this.lowSwapAc;
+    if (!ac) return;
+    if (!track.muted) {
+      this.fallBackToBase();
+      return;
+    }
+    const isCurrent = () => !ac.signal.aborted && this.basePc === pcw;
+    track.addEventListener('unmute', () => { if (isCurrent()) this.fallBackToBase(); }, { once: true, signal: ac.signal });
+    const armDeadline = () => {
+      this.setTimeout(() => {
+        if (!isCurrent()) return;
+        // A paused stream sends no frames by design.
+        if (this.isPaused) {
+          armDeadline();
+          return;
+        }
+        const positionMs = this.latestServerTimestampMs ?? this.currentPosition;
+        this.emit('nomedia', {
+          role: 'base',
+          verdict: 'noFirstFrame',
+          sessionPositionMs: this.pcOpenedAtMs.get(pcw) ?? this.currentPosition,
+          lastMediaTimestampMs: this.lastAcceptedTimestamps.get(pcw)?.timestampMs ?? null,
+        });
+        this.enterTerminal('base', positionMs, 'noMedia');
+      }, NO_FIRST_FRAME_RETRY_MS);
+    };
+    armDeadline();
+  }
+
+  private cancelLowSwap(): void {
+    this.lowSwapAc?.abort();
+    this.lowSwapAc = null;
+  }
+
   private forEachPc(callback: (pcw: PeerConnectionWrapper) => void): void {
     if (this.basePc) callback(this.basePc);
     if (this.upgradePc) callback(this.upgradePc);
@@ -598,14 +867,20 @@ export class CameraConnection extends Disposable {
    * Seek to a playback position. Within archive (or live→live), forwards a
    * `seek` over the data channel. On a live↔archive boundary flip, performs
    * a full reconnect because the server bakes `positionMs` into the SDP at
-   * handshake time and cannot switch modes mid-stream.
+   * handshake time and cannot switch modes mid-stream. Both origins send the
+   * same seek; only a user seek gives the roles a new rebuild budget and
+   * ends a terminal state.
    */
-  updatePosition(positionMs: number): void {
+  updatePosition(positionMs: number, origin: PositionOrigin = 'user'): void {
     const wasLive = !this.currentPosition;
     const willBeLive = !positionMs;
+    const fromMs = this.latestServerTimestampMs ?? this.currentPosition;
     this.currentPosition = positionMs;
     // User's seek is authoritative; clear so dcopen-resync doesn't override it.
     this.latestServerTimestampMs = undefined;
+    if (origin === 'user') this.lastUserSeekAt = performance.now();
+    // A live flip leaves the terminal span, whatever its origin.
+    if (origin === 'user' || wasLive !== willBeLive) this.resetRoleBudgets();
     if (wasLive !== willBeLive) {
       this.reconnectForPlaybackChange();
       return;
@@ -615,7 +890,27 @@ export class CameraConnection extends Disposable {
     // sending it would silently flip every provider to archive-at-1970 and
     // halt the stream (CLOUD-18232).
     if (willBeLive) return;
-    this.forEachPc((pcw) => pcw.sendSeek(positionMs));
+    this.forEachPc((pcw) => this.sendGuardedSeek(pcw, fromMs, positionMs));
+  }
+
+  /** DC seek that arms the PC's guard, so frames the server sent before the seek do not count as the new position. */
+  private sendGuardedSeek(pcw: PeerConnectionWrapper, fromMs: number, targetMs: number): void {
+    let guard = this.seekGuards.get(pcw);
+    if (!guard) {
+      guard = new SeekTimestampGuard();
+      this.seekGuards.set(pcw, guard);
+    }
+    const rate = typeof this.currentSpeed === 'number' ? this.currentSpeed : 1;
+    guard.arm(fromMs, targetMs, rate, performance.now());
+    pcw.sendSeek(targetMs);
+  }
+
+  /** False for a stale pre-seek timestamp of this PC. */
+  private acceptTimestamp(pcw: PeerConnectionWrapper, timestampMs: number): boolean {
+    const now = performance.now();
+    if (!(this.seekGuards.get(pcw)?.accept(timestampMs, now) ?? true)) return false;
+    this.lastAcceptedTimestamps.set(pcw, { timestampMs, atMs: now });
+    return true;
   }
 
   /** Whether this connection is currently paused, for any reason. */
@@ -672,6 +967,8 @@ export class CameraConnection extends Disposable {
       return sent;
     }
 
+    // A paused stream sent no frames: the no-media clock starts again here.
+    this.lastResumeAt = performance.now();
     // CLOUD-17616: reveal any track deferred while paused — playing is fine now.
     this.revealPendingVisibleTrack();
     if (this._needsBaseRebuild) {
@@ -707,19 +1004,50 @@ export class CameraConnection extends Disposable {
   updateSpeed(speed: number | 'unlimited'): void {
     if (speed === this.currentSpeed) return;
     this.currentSpeed = speed;
-    if (!this.currentPosition) return;
+    // A terminal base stays down until a user action; its next session opens at this speed.
+    if (!this.currentPosition || this._terminalState) return;
     this.reconnectForPlaybackChange();
   }
 
-  /** Full PC teardown + rebuild for recovery; keeps the last server timestamp so playback resumes where it was, not at the stale seek. */
-  reconnect(): void {
-    if (this.disposed) return;
+  /**
+   * Rebuild the visible role for recovery; returns whether anything was rebuilt.
+   * In archive a stalled upgrade falls back to the base and is not retried at
+   * once: a base rebuilt at a codec change would get the wrong codec
+   * (CLOUD-18835). A base that stalls twice at one position is terminal.
+   * Live rebuilds both roles, as a fresh live handshake needs.
+   */
+  reconnect(): boolean {
+    if (this.disposed) return false;
     // Only recover a connected-but-stalled PC; other states are owned by connectBase's retry/rearm.
-    if (this._state !== PeerState.connected) return;
+    if (this._state !== PeerState.connected) return false;
     // Silent on purpose: a rebuilt session there would be refused.
-    if (this._undecryptablePaused) return;
-    // Recovery, not a user action: keep the last server timestamp so the rebuilt PC resumes at the current playback position, not the stale seek.
-    this.reconnectForPlaybackChange(true);
+    if (this._undecryptablePaused) return false;
+    if (!this.currentPosition) {
+      // Recovery, not a user action: keep the last server timestamp.
+      this.reconnectForPlaybackChange(true);
+      return true;
+    }
+    if (this._isUpgraded) {
+      this.handleUpgradeFailure();
+      return true;
+    }
+    const positionMs = this.latestServerTimestampMs ?? this.currentPosition;
+    // MSE has no codec change to stall at: its stalls are rebuilt with no bound, as before.
+    // A base already terminal here is not counted again: an upgrade in flight decides.
+    if (
+      this._deliveryMethod !== 'mse' &&
+      (this.roleBudget.isTerminalAt('base', positionMs) ||
+        this.roleBudget.record('base', 'stall', positionMs, performance.now()) === 'terminal')
+    ) {
+      this.enterTerminal('base', positionMs, 'noMedia');
+      return false;
+    }
+    // Recovery, not a user action: open at the playback position and keep the last server timestamp, not the stale seek.
+    this.currentPosition = positionMs;
+    this.disposeBaseInternal();
+    this.updateState(PeerState.connecting);
+    this.connectBase();
+    return true;
   }
 
   /** Enable analytics metadata on the data channel. Reconnects the base connection. */
@@ -770,9 +1098,11 @@ export class CameraConnection extends Disposable {
    * Start (or restart) the base connection with aggressive retry.
    * The base stream is determined by {@link CameraConnectionConfig.initialStream}
    * and may be either PRIMARY or SECONDARY depending on codec viability.
+   * A `rebuild` after a `status:301` opens at its position, not at `currentPosition`.
+   * A session opened `afterNoMedia` gets the longer first-frame limit.
    * Fire-and-forget — errors are caught and emitted as events.
    */
-  private async connectBase(): Promise<void> {
+  private async connectBase(rebuild?: CodecChangeRebuild, afterNoMedia = false): Promise<void> {
     if (this.disposed || this._unsupportedCodec) return;
     // Reset circuit breaker per reconnect cycle so each cycle gets fresh attempts.
     this._consecutiveConnectFailures = 0;
@@ -793,7 +1123,7 @@ export class CameraConnection extends Disposable {
           diagTracker.phaseStart(this.connectionKey, `baseRetry#${_diagRetryAttempt}`);
           this.config.logger?.info?.(`[WEBRTC-DIAG] [${this.connectionKey}] connectBase retry attempt #${_diagRetryAttempt}`, { elapsed: (performance.now() - _diagStart).toFixed(1) + 'ms' });
           const _diagTicketStart = performance.now();
-          const openedAtMs = this.currentPosition;
+          const openedAtMs = rebuild?.positionMs ?? this.currentPosition;
           const signalingUrl = await this.config.signalingUrl(
             this.baseStream,
             this._deliveryMethod,
@@ -804,6 +1134,8 @@ export class CameraConnection extends Disposable {
           try {
             const pc = await this.createConnection(signalingUrl, retryAc.signal);
             this.pcOpenedAtMs.set(pc, openedAtMs);
+            if (rebuild) this.codecChangeSessions.set(pc, rebuild);
+            if (afterNoMedia) this.noMediaRetrySessions.add(pc);
             this._consecutiveConnectFailures = 0;
             return pc;
           } catch (err) {
@@ -875,6 +1207,7 @@ export class CameraConnection extends Disposable {
     this.cleanupBasePc();
 
     this.basePc = pcw;
+    this.baseConnectedAt = performance.now();
 
     this.baseCleanups.push(
       pcw.on('track', (detail) => {
@@ -896,11 +1229,16 @@ export class CameraConnection extends Disposable {
             track: detail.track,
             streams: [this.managedStream],
           } as TrackEventDetail);
+        } else {
+          this.awaitLowSwapFrame(detail.track, pcw);
         }
       }),
       pcw.on('timestamp', (detail) => {
+        // Check every timestamp, also while hidden, so the guard sees this PC's whole stream.
+        const fresh =
+          typeof detail.timestampMs === 'number' && this.acceptTimestamp(pcw, detail.timestampMs);
         if (!this._isUpgraded) {
-          if (typeof detail.timestampMs === 'number') {
+          if (fresh) {
             this.latestServerTimestampMs = detail.timestampMs;
           }
           this.emit('timestamp', detail);
@@ -930,6 +1268,7 @@ export class CameraConnection extends Disposable {
         }
       }),
       pcw.on('dcopen', () => this.resyncPausedState(pcw)),
+      pcw.on('streamchange', (detail) => this.handleStreamChange('base', pcw, detail)),
       pcw.on('metadata', (detail) => {
         // Metadata is UNCONDITIONAL — always forwarded from base,
         // regardless of whether the upgrade connection is active.
@@ -937,7 +1276,7 @@ export class CameraConnection extends Disposable {
       }),
       pcw.on('cannotdecrypt', (detail) => this.emit('cannotdecrypt', detail)),
       pcw.on('transcoding', (detail) => {
-        if (detail.video && this.blockTranscodedNativeStream()) return;
+        if (detail.video && this.blockTranscodedNativeStream(pcw)) return;
         if (detail.video && this.shouldFallbackToMse()) {
           this.reconnectWithMse();
         }
@@ -950,7 +1289,7 @@ export class CameraConnection extends Disposable {
     // Replay stored transcoding detail (arrives during signaling, before
     // ICE connects and before setBasePc is called — same pattern as
     // activeStream and deliveryMethod replay).
-    if (pcw.transcoding?.video && this.blockTranscodedNativeStream()) return;
+    if (pcw.transcoding?.video && this.blockTranscodedNativeStream(pcw)) return;
     if (pcw.transcoding?.video && this.shouldFallbackToMse()) {
       this.reconnectWithMse();
       return;
@@ -992,6 +1331,8 @@ export class CameraConnection extends Disposable {
           track,
           streams: [this.managedStream],
         } as TrackEventDetail);
+      } else if (track) {
+        this.awaitLowSwapFrame(track, pcw);
       }
     }
 
@@ -1037,13 +1378,17 @@ export class CameraConnection extends Disposable {
     }
     // Seek only applies in archive (a position is set).
     const target = this.latestServerTimestampMs ?? this.currentPosition;
+    const openedAtMs = this.pcOpenedAtMs.get(pcw);
+    // A 301 rebuild opened past the codec change: a seek back would replay the old codec.
+    const floorMs = this.codecChangeSessionOf(pcw)?.positionMs;
     if (
       this.currentPosition &&
+      (floorMs === undefined || target >= floorMs) &&
       (this.isPaused ||
         this.latestServerTimestampMs !== undefined ||
-        target !== this.pcOpenedAtMs.get(pcw))
+        target !== openedAtMs)
     ) {
-      pcw.sendSeek(target);
+      this.sendGuardedSeek(pcw, openedAtMs ?? this.currentPosition, target);
     }
     // CLOUD-17616: pause has now been (re)applied to this PC, so a track this PC
     // deferred while paused will show a frozen frame, not live-playing video.
@@ -1153,9 +1498,10 @@ export class CameraConnection extends Disposable {
 
   /**
    * Start the upgrade connection with gentle retry. On failure, silently
-   * falls back to base (no error event).
+   * falls back to base (no error event). A `rebuild` after a `status:301`
+   * opens at its position.
    */
-  private async connectUpgrade(): Promise<void> {
+  private async connectUpgrade(rebuild?: CodecChangeRebuild): Promise<void> {
     if (this.disposed || this._unsupportedCodec) return;
     // MSE delivers native quality — no upgrade concept.
     if (this._deliveryMethod === 'mse') return;
@@ -1179,7 +1525,7 @@ export class CameraConnection extends Disposable {
           // is the persistent metadata source and the upgrade/PRIMARY doesn't need it.
           const needsMetadata =
             this._metadataEnabled && this.upgradeStream === AvailableStreams.SECONDARY;
-          const openedAtMs = this.currentPosition;
+          const openedAtMs = rebuild?.positionMs ?? this.currentPosition;
           const signalingUrl = await this.config.signalingUrl(
             this.upgradeStream,
             this._deliveryMethod,
@@ -1188,6 +1534,7 @@ export class CameraConnection extends Disposable {
           );
           const pc = await this.createConnection(signalingUrl, retryAc.signal);
           this.pcOpenedAtMs.set(pc, openedAtMs);
+          if (rebuild) this.codecChangeSessions.set(pc, rebuild);
           return pc;
         },
         this.highResRetryConfig,
@@ -1221,6 +1568,7 @@ export class CameraConnection extends Disposable {
    */
   private setUpgradePc(pcw: PeerConnectionWrapper): void {
     this.upgradePc = pcw;
+    this.upgradeConnectedAt = performance.now();
 
     this.upgradeCleanups.push(
       pcw.on('track', (detail) => {
@@ -1240,8 +1588,10 @@ export class CameraConnection extends Disposable {
         } as TrackEventDetail);
       }),
       pcw.on('timestamp', (detail) => {
+        const fresh =
+          typeof detail.timestampMs === 'number' && this.acceptTimestamp(pcw, detail.timestampMs);
         if (this._isUpgraded) {
-          if (typeof detail.timestampMs === 'number') {
+          if (fresh) {
             this.latestServerTimestampMs = detail.timestampMs;
           }
           this.emit('timestamp', detail);
@@ -1263,6 +1613,7 @@ export class CameraConnection extends Disposable {
         }
       }),
       pcw.on('dcopen', () => this.resyncPausedState(pcw)),
+      pcw.on('streamchange', (detail) => this.handleStreamChange('upgrade', pcw, detail)),
       pcw.on('metadata', (detail) => {
         // Metadata from upgrade (HIGH stream) — the server only delivers
         // metadata on the high-quality stream, so this is the primary source.
@@ -1312,7 +1663,7 @@ export class CameraConnection extends Disposable {
       this.disposeUpgradeInternal();
       return;
     }
-    this.releaseHighRes();
+    this.fallBackToBase();
     this.reportUpgradeFailure();
   }
 
@@ -1331,6 +1682,133 @@ export class CameraConnection extends Disposable {
   private resetUpgradeBackoff(): void {
     this.upgradeFailures = 0;
     this.upgradeBackoffUntil = 0;
+  }
+
+  // ── Private: codec change (status:301) ──────────────────────────────
+
+  /**
+   * The server sends `status:301` on the data channel when the codec of this
+   * PC's stream changes (CLOUD-18835). Its renegotiation offer goes to the
+   * signaling socket, which is closed once ICE connects, so only this role is
+   * rebuilt, at a position past the change and within the role's budget. A
+   * session that never got media would get the same codec again: the role is
+   * terminal for its span.
+   */
+  private handleStreamChange(
+    role: BudgetRole,
+    pcw: PeerConnectionWrapper,
+    detail: StreamChangeEventDetail,
+  ): void {
+    if (this.disposed || pcw !== (role === 'base' ? this.basePc : this.upgradePc)) return;
+    if (this.handledStreamChanges.has(pcw)) return;
+    this.handledStreamChanges.add(pcw);
+
+    const media = role === 'base' ? this.baseMediaStream : this.upgradeMediaStream;
+    const track = media?.getVideoTracks()[0];
+    const cls = classifyStreamChange({
+      live: !this.currentPosition,
+      mse: this._deliveryMethod === 'mse',
+      trackMuted: track ? track.muted : null,
+      health: this.healthOf(pcw),
+    });
+    this.config.logger?.info?.(`[WEBRTC-DIAG] [${this.connectionKey}] status 301`, { role, cls, timestampMs: detail.timestampMs, t: performance.now() });
+    this.emit('streamchange', { role, cls, timestampMs: detail.timestampMs });
+    // A transcoded session (G1a VP8) has no codec change of its own.
+    if (cls === 'ignored' || pcw.transcoding?.video) return;
+
+    const now = performance.now();
+    const openedAtMs = this.pcOpenedAtMs.get(pcw) ?? this.currentPosition;
+    const accepted = this.lastAcceptedTimestamps.get(pcw);
+    const session = this.codecChangeSessionOf(pcw);
+    const target = cls === 'beforeFirstFrame'
+      ? { rule: 'handOff' as const }
+      : chooseCodecChangeTarget({
+        live: !this.currentPosition,
+        timestampMs: detail.timestampMs,
+        currentPositionMs: this.currentPosition,
+        lastUserSeekAtMs: this.lastUserSeekAt,
+        lastAcceptedTimestampAtMs: accepted?.atMs ?? null,
+        sessionStartedAtMs: this.codecChangeSessions.get(pcw)?.startedAtMs ?? null,
+        previous: session
+          ? { rule: session.rule, openedAtMs: session.positionMs, lastTimestampMs: accepted?.timestampMs ?? null }
+          : null,
+      });
+    if (target.rule === 'handOff') {
+      this.roleBudget.record(role, 'codecMismatch', openedAtMs, now);
+      this.enterTerminal(role, openedAtMs, 'codecMismatch');
+      return;
+    }
+    // No usable position: a rebuild at the old-codec time would loop.
+    if (target.rule === 'skip' || target.positionMs === undefined) return;
+
+    const rebuild: CodecChangeRebuild = { rule: target.rule, positionMs: target.positionMs, startedAtMs: now };
+    if (this.roleBudget.record(role, 'codecChange', rebuild.positionMs, now) === 'terminal') {
+      this.enterTerminal(role, rebuild.positionMs, 'codecMismatch');
+      return;
+    }
+    if (role === 'upgrade') {
+      // Low is wanted: the Low switch that waits for its base removes this upgrade.
+      if (this.lowSwapAc) return;
+      // Low shows while the new upgrade opens. Not an upgrade failure: no back-off.
+      this.fallBackToBase();
+      if (this.targetStream !== TargetStream.LOW) this.connectUpgrade(rebuild);
+      return;
+    }
+    this.disposeBaseInternal();
+    if (!this._isUpgraded) {
+      // The visible base plays on from the new codec.
+      this.currentPosition = rebuild.positionMs;
+      this.latestServerTimestampMs = undefined;
+      this.updateState(PeerState.connecting);
+    }
+    this.connectBase(rebuild);
+  }
+
+  /** The 301 rebuild that opened this PC, unless a user seek since then moved it elsewhere. */
+  private codecChangeSessionOf(pcw: PeerConnectionWrapper): CodecChangeRebuild | undefined {
+    const rebuild = this.codecChangeSessions.get(pcw);
+    if (!rebuild) return undefined;
+    if (this.lastUserSeekAt !== null && this.lastUserSeekAt >= rebuild.startedAtMs) return undefined;
+    return rebuild;
+  }
+
+  /**
+   * The role cannot play at this position. The upgrade falls back to the base.
+   * A visible base goes down: no PC, `noMedia`, `failed`, until a user action
+   * ({@link resetRoleBudgets}). A hidden base changes nothing on screen, unless
+   * a Low switch waits for it.
+   */
+  private enterTerminal(role: BudgetRole, positionMs: number, cause: TerminalCause): void {
+    if (role === 'upgrade') {
+      this.fallBackToBase();
+      this.reportUpgradeFailure();
+      return;
+    }
+    if (this.lowSwapAc) this.disposeUpgradeInternal();
+    if (this.upgradePc || this.upgradeRetryAc) return;
+    // A track deferred while paused came from this base: a resume must not reveal it.
+    this._pendingVisibleTrack = null;
+    this._pendingVisiblePcw = null;
+    // A PC that failed while paused must not open on resume under the terminal tile.
+    this._needsBaseRebuild = false;
+    this._needsUpgradeRebuild = false;
+    this.disposeBaseInternal();
+    this._terminalState = { role, cause, positionMs };
+    this.emit('terminal', this._terminalState);
+    this.emit('error', ConnectionError.noMedia);
+    this.updateState(PeerState.failed);
+  }
+
+  /** A user action gives every role a new budget and ends the terminal state; a terminal base opens again. */
+  private resetRoleBudgets(): void {
+    this.roleBudget.clear();
+    if (!this._terminalState) return;
+    this._terminalState = null;
+    this.emit('terminal', null);
+    if (!this.basePc && !this.baseRetryAc) {
+      this.updateState(PeerState.connecting);
+      this.connectBase();
+    }
   }
 
   // ── Private: connection factory ───────────────────────────────────────
@@ -1514,6 +1992,8 @@ export class CameraConnection extends Disposable {
       const onDeadline = () => {
         this.swapDeadlineTimer = null;
         if (gen !== this._swapGeneration || !newTrack.muted) return;
+        // Its PC is gone: a newer session owns the tile, and the outgoing frame is still the best one.
+        if (pcw?.disposed || newTrack.readyState === 'ended') return;
         if (this.isPaused) {
           // A paused stream sends no frames by design, so a muted track proves
           // nothing here. Keep waiting rather than blanking the frozen tile.
@@ -1633,6 +2113,8 @@ export class CameraConnection extends Disposable {
       this.resetUpgradeBackoff();
     }
     this.upgradePaintedAt = null;
+    // A Low switch waits for its base only while the upgrade is on screen.
+    this.cancelLowSwap();
     this.upgradeRetryAc?.abort();
     this.upgradeRetryAc = null;
     for (const cleanup of this.upgradeCleanups) cleanup();
@@ -1697,13 +2179,31 @@ export class CameraConnection extends Disposable {
    * CLOUD-18468: H264 always passes through SRTP, so a server that transcodes an H264 base
    * stream does it for another reason (e.g. it stitches a panoramic camera). MSE delivery
    * would be transcoded too, so report the stream as not supported instead.
+   * A 301 rebuild in archive is an exception (CLOUD-18835): it opened where the
+   * recorded codec is another one. The upgrade and the base stop, as above, but
+   * the base is terminal there and a user seek recovers.
    *
    * @returns `true` when the stream was blocked.
    */
-  private blockTranscodedNativeStream(): boolean {
+  private blockTranscodedNativeStream(pcw: PeerConnectionWrapper): boolean {
     if (this._deliveryMethod === 'mse') return false;
     const codec = this.config.mediaStreams?.find((s) => s.encoderIndex === this.baseStream)?.codec;
     if (codec !== KnownCodec.H264) return false;
+    const rebuild = this.codecChangeSessions.get(pcw);
+    if (rebuild && this.currentPosition) {
+      // A user seek since the rebuild moved the base: open a plain base there, as a seek does.
+      // A hidden base follows the upgrade, which that seek already moved.
+      if (!this.codecChangeSessionOf(pcw)) {
+        this.disposeBaseInternal();
+        if (!this._isUpgraded) this.updateState(PeerState.connecting);
+        this.connectBase();
+        return true;
+      }
+      // HQ stops too, as for a stream that is not supported; enterTerminal disposes the base.
+      this.disposeUpgradeInternal();
+      this.enterTerminal('base', rebuild.positionMs, 'codecMismatch');
+      return true;
+    }
     this.blockUnsupportedCodec(ConnectionError.transcodingDisabled);
     return true;
   }
@@ -1767,7 +2267,8 @@ export class CameraConnection extends Disposable {
    * needs reconnecting so its metadata flag updates.
    */
   private reconnectBaseForMetadata(): void {
-    if (this.disposed) return;
+    // A terminal base stays down until a user action; its next session opens with this flag.
+    if (this.disposed || this._terminalState) return;
 
     // Only reconnect upgrade if it carries SECONDARY (the metadata stream).
     const upgradeNeedsReconnect =
@@ -1929,5 +2430,100 @@ export class CameraConnection extends Disposable {
       packetsReceived,
       bytesReceived,
     });
+    this.sampleMedia(pc, stats);
+
+    // The hidden base too: the Low switch reveals it only while it gets RTP.
+    const hiddenBase = this._isUpgraded ? this.basePc : null;
+    if (hiddenBase) {
+      try {
+        this.sampleMedia(hiddenBase, await hiddenBase.getStats());
+      } catch {
+        // getStats can fail if the PC is closing — not actionable.
+      }
+    }
+    this.checkNoMedia();
+  }
+
+  private healthOf(pcw: PeerConnectionWrapper | null): PcMediaHealth | null {
+    return (pcw && this.mediaTrackers.get(pcw)?.snapshot()) ?? null;
+  }
+
+  /**
+   * Judge the role on screen from its decode counter (CLOUD-18835): DC
+   * timestamps do not prove that frames are decoded. A silent upgrade falls
+   * back to the base. A silent base is rebuilt once at the playback position,
+   * and the next verdict in that span is terminal.
+   */
+  private checkNoMedia(): void {
+    if (this.disposed || this._deliveryMethod === 'mse' || this._terminalState) return;
+    const role = this.presentingRole;
+    const pcw = role === 'upgrade' ? this.upgradePc : role === 'base' ? this.basePc : null;
+    if (!role || !pcw) return;
+
+    const now = performance.now();
+    // A resume restarts the clock like a user seek does.
+    const restartAt =
+      this.lastResumeAt !== null && (this.lastUserSeekAt === null || this.lastResumeAt > this.lastUserSeekAt)
+        ? this.lastResumeAt
+        : this.lastUserSeekAt;
+    const health = this.healthOf(pcw);
+    const verdict = evaluateNoMedia({
+      nowMs: now,
+      role,
+      live: !this.currentPosition,
+      paused: this._userPaused,
+      dataPaused: this._dataPaused,
+      hidden: document.visibilityState === 'hidden',
+      health,
+      sessionOpenedAtMs: role === 'upgrade' ? this.upgradeConnectedAt : this.baseConnectedAt,
+      openedByRetry: this.noMediaRetrySessions.has(pcw),
+      lastUserSeekAtMs: restartAt,
+      rate: typeof this.currentSpeed === 'number' ? this.currentSpeed : 1,
+    });
+    if (!verdict) {
+      // Frames decoded since the last sample: a role that plays long enough gets a new budget.
+      if (health && health.lastDecodedAt !== null && health.lastDecodedAt === health.sampledAt) {
+        this.roleBudget.noteStable(role, now);
+      }
+      return;
+    }
+
+    const positionMs = this.latestServerTimestampMs ?? this.currentPosition;
+    // A verdict already counted, while an upgrade is pending: the upgrade decides, no new failure.
+    if (role === 'base' && this.roleBudget.isTerminalAt('base', positionMs)) {
+      this.enterTerminal('base', positionMs, 'noMedia');
+      return;
+    }
+
+    this.config.logger?.info?.(`[WEBRTC-DIAG] [${this.connectionKey}] no media`, { role, verdict, t: now });
+    this.emit('nomedia', {
+      role,
+      verdict,
+      sessionPositionMs: this.pcOpenedAtMs.get(pcw) ?? this.currentPosition,
+      lastMediaTimestampMs: this.lastAcceptedTimestamps.get(pcw)?.timestampMs ?? null,
+    });
+    if (role === 'upgrade') {
+      this.handleUpgradeFailure();
+      return;
+    }
+    if (this.roleBudget.record('base', 'noMedia', positionMs, now) === 'terminal') {
+      this.enterTerminal('base', positionMs, 'noMedia');
+      return;
+    }
+    // Recovery, not a user action: open at the playback position.
+    this.currentPosition = positionMs;
+    this.disposeBaseInternal();
+    this.updateState(PeerState.connecting);
+    this.connectBase(undefined, true);
+  }
+
+  /** Feed a PC's inbound video counters to its tracker; a new PC starts a fresh record. */
+  private sampleMedia(pcw: PeerConnectionWrapper, stats: RTCStatsReport): void {
+    let tracker = this.mediaTrackers.get(pcw);
+    if (!tracker) {
+      tracker = new DecodedFrameTracker();
+      this.mediaTrackers.set(pcw, tracker);
+    }
+    tracker.sample(readInboundVideo(stats), performance.now());
   }
 }

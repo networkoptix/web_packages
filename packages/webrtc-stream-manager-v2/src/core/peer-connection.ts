@@ -112,6 +112,8 @@ export class PeerConnectionWrapper extends Disposable {
   private _activeStream: MediaStream | null = null;
   private _deliveryMethodDetail: DeliveryMethodEventDetail | null = null;
   private _transcodingDetail: TranscodingEventDetail | null = null;
+  private _streamChange: StreamChangeEventDetail | null = null;
+  private _streamChangeCount = 0;
 
   /** Current peer connection lifecycle state. */
   get state(): PeerState {
@@ -149,6 +151,20 @@ export class PeerConnectionWrapper extends Disposable {
    */
   get transcoding(): TranscodingEventDetail | null {
     return this._transcodingDetail;
+  }
+
+  /**
+   * The first `status:301` stream change received on the data channel.
+   * Only the first one is emitted; later ones are counted in
+   * {@link streamChangeCount}.
+   */
+  get streamChange(): StreamChangeEventDetail | null {
+    return this._streamChange;
+  }
+
+  /** Number of `status:301` messages received, including the first. */
+  get streamChangeCount(): number {
+    return this._streamChangeCount;
   }
 
   /** @internal Diagnostic label for this peer connection instance. */
@@ -411,7 +427,9 @@ export class PeerConnectionWrapper extends Disposable {
   // ── Signaling ───────────────────────────────────────────────────────────
 
   private async handleSignalingMessage(data: unknown): Promise<void> {
-    if (this.disposed) return;
+    // The socket is disposed once ICE connects. Messages it still delivers
+    // (e.g. an in-band renegotiation offer) are not handled.
+    if (this.disposed || this.signaling.disposed) return;
     const _diagMsgStart = performance.now();
 
     // Transcoding notification from server (may arrive alongside SDP in
@@ -580,9 +598,21 @@ export class PeerConnectionWrapper extends Disposable {
       } else if (isConfirmationMessage(parsed)) {
         this.emit('confirmation', undefined);
       } else if (isStreamChangeMessage(parsed)) {
-        this.emit('streamchange', {
+        // Some servers send a 301 per video packet: count all, emit the first.
+        this._streamChangeCount++;
+        if (this._streamChange) return;
+        const detail: StreamChangeEventDetail = {
           stream: this.lastRequestedStream,
-        } satisfies StreamChangeEventDetail);
+        };
+        const { timestampMs, deviceId } = parsed;
+        if (typeof timestampMs === 'number' && Number.isFinite(timestampMs) && timestampMs > 0) {
+          detail.timestampMs = timestampMs;
+        }
+        if (typeof deviceId === 'string') {
+          detail.deviceId = deviceId;
+        }
+        this._streamChange = detail;
+        this.emit('streamchange', detail);
       } else if (isMetadataMessage(parsed)) {
         this.emit('metadata', {
           metadata: parsed.metadata,

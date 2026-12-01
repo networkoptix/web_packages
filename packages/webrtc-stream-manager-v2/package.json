@@ -1,6 +1,6 @@
 {
   "name": "@networkoptix/webrtc-stream-manager",
-  "version": "0.1.29",
+  "version": "0.1.30",
   "description": "WebRTC stream manager for Nx Meta VMS cameras",
   "author": "Network Optix",
   "license": "MPL-2.0",

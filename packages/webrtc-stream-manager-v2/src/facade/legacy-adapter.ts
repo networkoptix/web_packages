@@ -2,7 +2,7 @@
 
 import { Observable, BehaviorSubject, Subject, takeUntil, of } from 'rxjs';
 import { StreamManager, type StreamManagerConfig } from '../core/stream-manager';
-import type { CameraConnection } from '../core/camera-connection';
+import type { CameraConnection, TerminalStateDetail } from '../core/camera-connection';
 import {
   type WebRtcUrlConfig,
   AvailableStreams,
@@ -385,10 +385,15 @@ export class WebRTCStreamManager {
       // A reused connection (same camera in several cells) has already fired its
       // track event, so replay the current stream to late subscribers.
       // A codec blocked at construction never fires its error to anyone, so replay that too.
+      // A terminal connection replays its error, not the stream it played before.
       const unsupportedCodec = _connection.unsupportedCodec;
       const activeStream = _connection.activeStream;
       if (unsupportedCodec) {
         const tuple: [MediaStream | null, ConnectionError | null, WebRTCStreamManager] = [null, unsupportedCodec, this];
+        this.mediaStream$.next(tuple);
+        subscriber.next(tuple);
+      } else if (_connection.terminalState) {
+        const tuple: [MediaStream | null, ConnectionError | null, WebRTCStreamManager] = [null, ConnectionError.noMedia, this];
         this.mediaStream$.next(tuple);
         subscriber.next(tuple);
       } else if (activeStream) {
@@ -450,17 +455,30 @@ export class WebRTCStreamManager {
   }
 
   /**
-   * Update playback position for this specific camera.
+   * Re-sync this camera to the timeline (not a user seek: a terminal camera stays down).
    * Returns true if the data channel was used.
    */
   updatePosition(position: number): boolean {
-    this._connection.updatePosition(position);
+    this._connection.updatePosition(position, 'resync');
     return true;
   }
 
-  /** Full PC teardown + rebuild. Use to recover silent stalls (DC seek won't help). */
-  reconnect(): void {
-    this._connection.reconnect();
+  /**
+   * Full PC teardown + rebuild. Use to recover silent stalls (DC seek won't help).
+   * Returns false when refused (not connected, or the rebuild budget made it terminal).
+   */
+  reconnect(): boolean {
+    return this._connection.reconnect();
+  }
+
+  /** Whether the no-media detector owns recovery for this camera; other stall recovery should leave it alone. */
+  noMediaDetectorActive(): boolean {
+    return this._connection.noMediaDetectorActive();
+  }
+
+  /** Set while the visible base cannot play; a user seek, a target change or a live flip clears it. */
+  get terminalState(): TerminalStateDetail | null {
+    return this._connection.terminalState;
   }
 
   /** Pause this camera's server-side stream via the data channel. */

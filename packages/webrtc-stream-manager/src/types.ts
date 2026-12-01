@@ -37,7 +37,8 @@ export enum ConnectionError {
     proxyDisabled = 'proxyDisabled',
     transcodingDisabled = 'transcodingDisabled',
     mjpegDisabled = 'mjpegDisabled',
-    invalidAccessToken = 'invalidAccessToken'
+    invalidAccessToken = 'invalidAccessToken',
+    noMedia = 'noMedia'
 }
 
 export enum StreamQuality {

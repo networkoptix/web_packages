@@ -98,6 +98,7 @@ export {
   setMaxFpsOnBootstrap,
 } from './utils/frame-rate';
 export type { FrameRateSnapshot } from './utils/frame-rate';
+export { SEEK_TS_TOLERANCE_MS } from './utils/seek-timestamp-guard';
 
 // ──────────────────────────────────────────────────────────────
 // Legacy compatibility surface (ported from v1 for 0.1.x drop-in)
