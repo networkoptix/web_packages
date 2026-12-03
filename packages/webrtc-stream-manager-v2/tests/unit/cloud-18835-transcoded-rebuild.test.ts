@@ -341,11 +341,10 @@ function simulateUnmute(track: MediaStreamTrack): void {
 
 // ─── CLOUD-18835 x CLOUD-18468: a 301 rebuild that the server transcodes ────
 //
-// The camera config says H264 for the base (SECONDARY), so CLOUD-18468 blocks a
-// transcoded H264 base as "not supported". A 301 rebuild opens at a position
-// recorded in another codec, which the server transcodes: that is a codec
-// mismatch at that span, not a camera that cannot play. It must go terminal
-// (UNAVAILABLE, a user seek recovers), not NOT SUPPORTED for good.
+// A 301 rebuild opens at a position recorded in another codec, which the server
+// transcodes: that is the footage at that span, not a camera that cannot play.
+// As for any archive offer (CLOUD-18977), AUTO and HIGH try the other stream once,
+// and where none plays the tile is NOT SUPPORTED there, not for good: a user seek recovers.
 
 const T0 = 1_000_000;
 const PRIMARY = AvailableStreams.PRIMARY; // 0 = upgrade (High)
@@ -419,8 +418,8 @@ function paint(pcw: MockInstance, id: string) {
 }
 
 /** Archive (or live when 0), base painted and on screen. */
-async function setupBase(initialPosition = T0) {
-  const cc = new CameraConnection(urlConfig({ initialPosition }));
+async function setupBase(initialPosition = T0, extra: Partial<CameraConnectionConfig> = {}) {
+  const cc = new CameraConnection(urlConfig({ initialPosition, ...extra }));
   await vi.advanceTimersByTimeAsync(0);
   const basePcw = getMock(0);
   basePcw.simulateStateChange(PeerState.connected);
@@ -463,7 +462,19 @@ async function connectTranscoded(path: TranscodingPath, pcw = newest()): Promise
   return pcw;
 }
 
-describe('CLOUD-18835: a transcoded 301 base rebuild goes terminal, not NOT SUPPORTED', () => {
+const LOW = { targetStream: TargetStream.LOW };
+
+/** AUTO's one try on the other stream after `refused`: that base is transcoded too. */
+async function refuseSwappedBase(path: TranscodingPath, refused: MockInstance): Promise<MockInstance> {
+  const swapped = newest();
+  expect(swapped).not.toBe(refused);
+  expect(urlOf(swapped).stream).toBe(PRIMARY);
+  await connectTranscoded(path, swapped);
+  await settle(1_000);
+  return swapped;
+}
+
+describe('CLOUD-18835: a transcoded 301 base rebuild shows NOT SUPPORTED at that footage, not terminal', () => {
   beforeEach(() => {
     vi.useFakeTimers({
       toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'setImmediate', 'clearImmediate', 'Date', 'performance'],
@@ -480,8 +491,8 @@ describe('CLOUD-18835: a transcoded 301 base rebuild goes terminal, not NOT SUPP
   });
 
   describe.each<TranscodingPath>(['event', 'replay'])('transcoding via %s', (path) => {
-    it('a. visible base: terminal codecMismatch with noMedia, the transcoded PC disposed', async () => {
-      const { cc, basePcw } = await setupBase(T0);
+    it('a. visible LOW base: transcodingDisabled, the transcoded PC disposed', async () => {
+      const { cc, basePcw } = await setupBase(T0, LOW);
       const errors = vi.fn();
       const mseFallback = vi.fn();
       cc.on('error', errors);
@@ -498,10 +509,10 @@ describe('CLOUD-18835: a transcoded 301 base rebuild goes terminal, not NOT SUPP
       const pcw = await connectTranscoded(path);
       await settle(1_000);
 
-      expect(cc.terminalState).toMatchObject({ role: 'base', cause: 'codecMismatch' });
-      expect(errors).toHaveBeenCalledWith(ConnectionError.noMedia);
-      expect(errors).not.toHaveBeenCalledWith(ConnectionError.transcodingDisabled);
-      expect(cc.unsupportedCodec).toBeNull();
+      expect(cc.terminalState).toBeNull();
+      expect(errors).toHaveBeenCalledWith(ConnectionError.transcodingDisabled);
+      expect(errors).not.toHaveBeenCalledWith(ConnectionError.noMedia);
+      expect(cc.unsupportedCodec).toBe(ConnectionError.transcodingDisabled);
       expect(cc.state).toBe(PeerState.failed);
       expect(pcw.disposed).toBe(true);
       expect(mseFallback).not.toHaveBeenCalled();
@@ -509,22 +520,20 @@ describe('CLOUD-18835: a transcoded 301 base rebuild goes terminal, not NOT SUPP
       expect(mockState.instances).toHaveLength(before + 1);
     });
 
-    it('b. a user seek after it opens a new base and ends the terminal state', async () => {
-      const { cc, basePcw } = await setupBase(T0);
+    it('b. a user seek after it opens a new base and ends NOT SUPPORTED', async () => {
+      const { cc, basePcw } = await setupBase(T0, LOW);
       const before = mockState.instances.length;
       basePcw.simulateStreamChange({ stream: SECONDARY, timestampMs: T0 + 5_000 });
       await settle();
       await connectTranscoded(path);
       await settle(1_000);
-      expect(cc.terminalState).not.toBeNull();
-      const terminal = vi.fn();
-      cc.on('terminal', terminal);
+      expect(cc.unsupportedCodec).toBe(ConnectionError.transcodingDisabled);
 
       const S = T0 + 60_000;
       cc.updatePosition(S, 'user');
       await settle();
 
-      expect(terminal).toHaveBeenCalledWith(null);
+      expect(cc.unsupportedCodec).toBeNull();
       expect(cc.terminalState).toBeNull();
       const fresh = wrappersFrom(before + 1, SECONDARY);
       expect(fresh).toHaveLength(1);
@@ -532,7 +541,7 @@ describe('CLOUD-18835: a transcoded 301 base rebuild goes terminal, not NOT SUPP
       expect(cc.state).toBe(PeerState.connecting);
     });
 
-    it('c. hidden base: HQ stops as in the visible case, terminal codecMismatch; a user seek recovers', async () => {
+    it('c. hidden base: HQ stops, the base tries PRIMARY once, then NOT SUPPORTED; a user seek recovers', async () => {
       const { cc, basePcw, upPcw } = await setupUpgraded(T0);
       const errors = vi.fn();
       cc.on('error', errors);
@@ -548,28 +557,32 @@ describe('CLOUD-18835: a transcoded 301 base rebuild goes terminal, not NOT SUPP
 
       expect(cc.isHighRes).toBe(false);
       expect(upPcw.disposed).toBe(true);
-      expect(cc.terminalState).toMatchObject({ role: 'base', cause: 'codecMismatch' });
-      expect(errors).toHaveBeenCalledWith(ConnectionError.noMedia);
-      expect(errors).not.toHaveBeenCalledWith(ConnectionError.transcodingDisabled);
-      expect(cc.unsupportedCodec).toBeNull();
-      expect(cc.state).toBe(PeerState.failed);
       expect(pcw.disposed).toBe(true);
+      expect(errors).not.toHaveBeenCalled();
+
+      await refuseSwappedBase(path, pcw);
+
+      expect(cc.terminalState).toBeNull();
+      expect(errors).toHaveBeenCalledWith(ConnectionError.transcodingDisabled);
+      expect(errors).not.toHaveBeenCalledWith(ConnectionError.noMedia);
+      expect(cc.unsupportedCodec).toBe(ConnectionError.transcodingDisabled);
+      expect(cc.state).toBe(PeerState.failed);
       // No new session until a user action.
-      expect(mockState.instances).toHaveLength(before + 1);
+      expect(mockState.instances).toHaveLength(before + 2);
 
       const S = T0 + 60_000;
       cc.updatePosition(S, 'user');
       await settle();
 
-      expect(cc.terminalState).toBeNull();
-      const fresh = wrappersFrom(before + 1, SECONDARY);
+      expect(cc.unsupportedCodec).toBeNull();
+      const fresh = wrappersFrom(before + 2, SECONDARY);
       expect(fresh).toHaveLength(1);
       expect(urlOf(fresh[0]).positionMs).toBe(S);
       expect(cc.state).toBe(PeerState.connecting);
     });
   });
 
-  it('e. visible base with an upgrade in flight: the upgrade is dropped and the tile is terminal, not blank', async () => {
+  it('e. visible base with an upgrade in flight: the upgrade is dropped and PRIMARY opens at the 301, not blank', async () => {
     const { cc, basePcw } = await setupBase(T0);
     const errors = vi.fn();
     cc.on('error', errors);
@@ -587,12 +600,14 @@ describe('CLOUD-18835: a transcoded 301 base rebuild goes terminal, not NOT SUPP
     await connectTranscoded('replay', rebuilt);
     await settle(1_000);
 
-    expect(cc.terminalState).toMatchObject({ role: 'base', cause: 'codecMismatch' });
-    expect(errors).toHaveBeenCalledWith(ConnectionError.noMedia);
-    expect(cc.unsupportedCodec).toBeNull();
+    expect(cc.terminalState).toBeNull();
+    expect(errors).not.toHaveBeenCalled();
     expect(rebuilt.disposed).toBe(true);
     expect(upPcw.disposed).toBe(true);
     expect(cc.isHighRes).toBe(false);
+    expect(newest()).not.toBe(upPcw);
+    expect(urlOf(newest())).toEqual({ stream: PRIMARY, positionMs: T0 + 5_001 });
+    expect(cc.state).toBe(PeerState.connecting);
   });
 
   it('f. a transcoded H265 301 rebuild still falls back to MSE', async () => {
@@ -623,8 +638,8 @@ describe('CLOUD-18835: a transcoded 301 base rebuild goes terminal, not NOT SUPP
   });
 
   describe('d. negatives: CLOUD-18468 stays as it is outside 301 rebuilds', () => {
-    it('a plain archive base that is transcoded still reports transcodingDisabled', async () => {
-      const cc = new CameraConnection(urlConfig({ initialPosition: T0 }));
+    it('a plain archive LOW base that is transcoded still reports transcodingDisabled', async () => {
+      const cc = new CameraConnection(urlConfig({ initialPosition: T0, ...LOW }));
       await vi.advanceTimersByTimeAsync(0);
       const errors = vi.fn();
       cc.on('error', errors);
@@ -637,8 +652,8 @@ describe('CLOUD-18835: a transcoded 301 base rebuild goes terminal, not NOT SUPP
       expect(pcw.disposed).toBe(true);
     });
 
-    it('a plain archive base that gets the transcoding event later still reports transcodingDisabled', async () => {
-      const { cc, basePcw } = await setupBase(T0);
+    it('a plain archive LOW base that gets the transcoding event later still reports transcodingDisabled', async () => {
+      const { cc, basePcw } = await setupBase(T0, LOW);
       const errors = vi.fn();
       cc.on('error', errors);
       basePcw.simulateTranscoding({ video: true });
@@ -663,19 +678,19 @@ describe('CLOUD-18835: a transcoded 301 base rebuild goes terminal, not NOT SUPP
       expect(pcw.disposed).toBe(true);
     });
 
-    it('a resync position update does not end the terminal state', async () => {
-      const { cc, basePcw } = await setupBase(T0);
+    it('a resync position update does not end NOT SUPPORTED', async () => {
+      const { cc, basePcw } = await setupBase(T0, LOW);
       basePcw.simulateStreamChange({ stream: SECONDARY, timestampMs: T0 + 5_000 });
       await settle();
       await connectTranscoded('replay');
       await settle(1_000);
-      expect(cc.terminalState).toMatchObject({ role: 'base', cause: 'codecMismatch' });
+      expect(cc.unsupportedCodec).toBe(ConnectionError.transcodingDisabled);
       const before = mockState.instances.length;
 
       cc.updatePosition(T0 + 6_000, 'resync');
       await settle();
 
-      expect(cc.terminalState).toMatchObject({ role: 'base', cause: 'codecMismatch' });
+      expect(cc.unsupportedCodec).toBe(ConnectionError.transcodingDisabled);
       expect(mockState.instances).toHaveLength(before);
     });
   });
@@ -760,7 +775,7 @@ describe('CLOUD-18835: a transcoded 301 rebuild that a user seek superseded', ()
   });
 });
 
-describe('CLOUD-18835: a PC that failed while paused, then a terminal base', () => {
+describe('CLOUD-18835: a PC that failed while paused, then a NOT SUPPORTED base', () => {
   beforeEach(() => {
     vi.useFakeTimers({
       toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'setImmediate', 'clearImmediate', 'Date', 'performance'],
@@ -776,7 +791,7 @@ describe('CLOUD-18835: a PC that failed while paused, then a terminal base', () 
     vi.useRealTimers();
   });
 
-  it('j. resume does not open HQ under the terminal tile', async () => {
+  it('j. resume does not open HQ under the NOT SUPPORTED tile', async () => {
     const { cc, basePcw } = await setupBase(T0);
     const before = mockState.instances.length;
     basePcw.simulateStreamChange({ stream: SECONDARY, timestampMs: T0 + 5_000 });
@@ -798,23 +813,24 @@ describe('CLOUD-18835: a PC that failed while paused, then a terminal base', () 
     await vi.advanceTimersByTimeAsync(0);
     expect(upPcw.disposed).toBe(true);
 
-    // The rebuilt base is transcoded: terminal.
+    // The rebuilt base is transcoded, and so is the PRIMARY one AUTO tries.
     await connectTranscoded('replay', rebuilt);
     await settle(1_000);
-    expect(cc.terminalState).toMatchObject({ role: 'base', cause: 'codecMismatch' });
-    const afterTerminal = mockState.instances.length;
+    await refuseSwappedBase('replay', rebuilt);
+    expect(cc.unsupportedCodec).toBe(ConnectionError.transcodingDisabled);
+    const afterBlock = mockState.instances.length;
 
     cc.sendResume();
     await settle(1_000);
 
-    expect(wrappersFrom(afterTerminal, PRIMARY)).toHaveLength(0);
-    expect(mockState.instances).toHaveLength(afterTerminal);
+    expect(wrappersFrom(afterBlock, PRIMARY)).toHaveLength(0);
+    expect(mockState.instances).toHaveLength(afterBlock);
     expect(cc.isHighRes).toBe(false);
-    expect(cc.terminalState).toMatchObject({ role: 'base', cause: 'codecMismatch' });
+    expect(cc.unsupportedCodec).toBe(ConnectionError.transcodingDisabled);
     expect(cc.state).toBe(PeerState.failed);
   });
 
-  it('k. resume does not open a base under the terminal tile after a base failed while paused', async () => {
+  it('k. resume does not open a base under the NOT SUPPORTED tile after a base failed while paused', async () => {
     const { cc, basePcw } = await setupBase(T0);
     cc.sendPause();
     // The base fails while paused: its rebuild waits for resume.
@@ -832,7 +848,7 @@ describe('CLOUD-18835: a PC that failed while paused, then a terminal base', () 
     reopened.simulateTimestamp({ timestampMs: T0 + 40, rtpTimestamp: 3_600 });
     await settle(1_000);
 
-    // 301, and the rebuilt base is transcoded: terminal.
+    // 301, and the rebuilt base is transcoded, and so is the PRIMARY one AUTO tries.
     const before = mockState.instances.length;
     reopened.simulateStreamChange({ stream: SECONDARY, timestampMs: T0 + 5_000 });
     await settle();
@@ -840,14 +856,15 @@ describe('CLOUD-18835: a PC that failed while paused, then a terminal base', () 
     expect(rebuilt).toBeDefined();
     await connectTranscoded('replay', rebuilt);
     await settle(1_000);
-    expect(cc.terminalState).toMatchObject({ role: 'base', cause: 'codecMismatch' });
-    const afterTerminal = mockState.instances.length;
+    await refuseSwappedBase('replay', rebuilt);
+    expect(cc.unsupportedCodec).toBe(ConnectionError.transcodingDisabled);
+    const afterBlock = mockState.instances.length;
 
     cc.sendResume();
     await settle(1_000);
 
-    expect(mockState.instances).toHaveLength(afterTerminal);
-    expect(cc.terminalState).toMatchObject({ role: 'base', cause: 'codecMismatch' });
+    expect(mockState.instances).toHaveLength(afterBlock);
+    expect(cc.unsupportedCodec).toBe(ConnectionError.transcodingDisabled);
     expect(cc.state).toBe(PeerState.failed);
   });
 });

@@ -73,6 +73,7 @@ const { mockState, MockStreamManager, MockCameraConnection } = vi.hoisted(() => 
     }
 
     updatePosition = vi.fn();
+    setResumePosition = vi.fn();
     updateSpeed = vi.fn();
     setDataPaused = vi.fn().mockReturnValue(true);
     activeStreamIndex = 1;
@@ -313,7 +314,7 @@ describe('CLOUD-18835 GAP-B facade terminal surface', () => {
     late.sub.unsubscribe();
   });
 
-  it('CLOUD-18835 FT-4 updateAvailableStreams([SECONDARY], resumeAtMs) sets LOW and does not seek; the blocked-codec branch seeks with the user origin', () => {
+  it('CLOUD-18835 FT-4 updateAvailableStreams([SECONDARY], resumeAtMs) sets LOW and does not seek; the blocked-codec branch resumes at resumeAtMs', () => {
     // Given a facade instance whose connection plays (unsupportedCodec null)
     const { received, sub, connection } = connectAndCollect();
     const stream = { id: 'high' } as unknown as MediaStream;
@@ -337,14 +338,11 @@ describe('CLOUD-18835 GAP-B facade terminal surface', () => {
     // When the same call comes
     instance.updateAvailableStreams([AvailableStreams.SECONDARY], resumeAtMs);
 
-    // Then it seeks to resumeAtMs with the default ('user') origin, never 'resync'.
-    // Reason: it runs before the target change and is user intent. A 'resync' seek is
-    // ignored by a terminal CC (T-4), so routing it through the facade instance
-    // updatePosition() (which passes 'resync' after FA-2) would lose resumeAtMs.
-    expect(connection.updatePosition).toHaveBeenCalledTimes(1);
-    const args = connection.updatePosition.mock.calls[0];
-    expect(args[0]).toBe(resumeAtMs);
-    expect(args[1] === undefined || args[1] === 'user').toBe(true);
+    // Then the target change reopens at resumeAtMs. Not a seek: in archive a user seek
+    // already chooses the streams again (CLOUD-18977), and a 'resync' one would lose resumeAtMs.
+    expect(connection.setResumePosition).toHaveBeenCalledOnce();
+    expect(connection.setResumePosition).toHaveBeenCalledWith(resumeAtMs);
+    expect(connection.updatePosition).not.toHaveBeenCalled();
     expect(connection.targetStream).toBe(TargetStream.LOW);
     sub.unsubscribe();
   });

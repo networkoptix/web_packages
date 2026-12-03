@@ -57,6 +57,7 @@ const { mockState, MockStreamManager, MockCameraConnection } = vi.hoisted(() => 
     }
 
     updatePosition = vi.fn();
+    setResumePosition = vi.fn();
     updateSpeed = vi.fn();
     setDataPaused = vi.fn().mockReturnValue(true);
     setUndecryptablePaused = vi.fn().mockReturnValue(true);
@@ -857,7 +858,7 @@ describe('WebRTCStreamManager (legacy facade)', () => {
       const mockConnection = mockState.connections.get('sys1:cam1')!;
       mockConnection.unsupportedCodec = ConnectionError.mjpegDisabled;
       const calls: string[] = [];
-      mockConnection.updatePosition.mockImplementation((p: number) => calls.push(`position ${p}`));
+      mockConnection.setResumePosition.mockImplementation((p: number) => calls.push(`position ${p}`));
       Object.defineProperty(mockConnection, 'targetStream', { set: (t: TargetStream) => calls.push(`target ${t}`) });
       const emissions: any[] = [];
       const sub = obs.subscribe((value) => emissions.push(value));
@@ -880,6 +881,7 @@ describe('WebRTCStreamManager (legacy facade)', () => {
 
       (emissions[0][2] as WebRTCStreamManager).updateAvailableStreams([AvailableStreams.SECONDARY], 1_060_000);
 
+      expect(mockConnection.setResumePosition).not.toHaveBeenCalled();
       expect(mockConnection.updatePosition).not.toHaveBeenCalled();
       sub.unsubscribe();
     });

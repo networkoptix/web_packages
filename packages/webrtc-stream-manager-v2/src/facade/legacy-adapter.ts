@@ -545,7 +545,7 @@ export class WebRTCStreamManager {
   updateAvailableStreams(streams: AvailableStreams[], resumeAtMs?: number): void {
     // Its own position is the last seek, long behind a marker that kept moving while it was blocked.
     if (resumeAtMs && this._connection.unsupportedCodec) {
-      this._connection.updatePosition(resumeAtMs);
+      this._connection.setResumePosition(resumeAtMs);
     }
     let target: TargetStream;
     if (streams.length === 1 && streams[0] === AvailableStreams.SECONDARY) {

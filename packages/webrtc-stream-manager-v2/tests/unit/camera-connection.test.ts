@@ -2999,6 +2999,19 @@ describe('CameraConnection codec that needs transcoding', () => {
     { codec: KnownCodec.MJPEG, encoderIndex: AvailableStreams.PRIMARY },
     { codec: KnownCodec.H264, encoderIndex: AvailableStreams.SECONDARY },
   ];
+  // Live codecs: archive footage may have been recorded with others.
+  const H264_BOTH = [
+    { codec: KnownCodec.H264, encoderIndex: AvailableStreams.PRIMARY },
+    { codec: KnownCodec.H264, encoderIndex: AvailableStreams.SECONDARY },
+  ];
+  const ARCHIVE_MS = 1_700_000_000_000;
+
+  /** The PC connects with an offer the server transcodes. */
+  async function connectTranscoded(pcw: ReturnType<typeof getMock>): Promise<void> {
+    pcw.setStoredTranscoding({ video: true });
+    pcw.simulateStateChange(PeerState.connected);
+    await vi.advanceTimersByTimeAsync(0);
+  }
 
   beforeEach(() => {
     vi.useFakeTimers();
@@ -3093,7 +3106,7 @@ describe('CameraConnection codec that needs transcoding', () => {
     expect(cc.unsupportedCodec).toBeNull();
   });
 
-  it('stays down through seeks, resume and metadata changes while blocked', async () => {
+  it('stays down through live seeks, resume and metadata changes while blocked', async () => {
     const { cc } = await setupWithLowConnected({
       ...TEST_CONFIG,
       initialStream: AvailableStreams.PRIMARY,
@@ -3102,13 +3115,200 @@ describe('CameraConnection codec that needs transcoding', () => {
     cc.targetStream = TargetStream.LOW;
     await vi.advanceTimersByTimeAsync(0);
 
-    cc.updatePosition(1_700_000_000_000);
+    cc.updatePosition(0);
     cc.sendPause();
     cc.sendResume();
     cc.disableMetadata();
     await vi.advanceTimersByTimeAsync(60_000);
 
     expect(mockState.instances).toHaveLength(1);
+  });
+
+  it('tries again after a seek into the archive, which may hold other codecs', async () => {
+    const { cc } = await setupWithLowConnected({
+      ...TEST_CONFIG,
+      initialStream: AvailableStreams.PRIMARY,
+      mediaStreams: H264_MAIN_MJPEG_SUB,
+    });
+    cc.targetStream = TargetStream.LOW;
+    await vi.advanceTimersByTimeAsync(0);
+
+    cc.updatePosition(ARCHIVE_MS);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(mockState.instances).toHaveLength(2);
+    expect(getMock(1).signalingUrl).toContain(`stream=${AvailableStreams.SECONDARY}`);
+    expect(cc.unsupportedCodec).toBeNull();
+  });
+
+  type TranscodedBaseCase = {
+    targetStream: TargetStream;
+    initialStream: AvailableStreams;
+    /** Streams of the PCs opened after the first, each one offered transcoded. */
+    reopened: AvailableStreams[];
+  };
+
+  it.each<[string, TranscodedBaseCase]>([
+    [
+      'shows transcodingDisabled when the LOW stream of the footage needs transcoding',
+      { targetStream: TargetStream.LOW, initialStream: AvailableStreams.SECONDARY, reopened: [] },
+    ],
+    [
+      'shows transcodingDisabled when the HIGH base of the footage needs transcoding',
+      { targetStream: TargetStream.HIGH, initialStream: AvailableStreams.PRIMARY, reopened: [] },
+    ],
+    [
+      'opens the other stream once in AUTO, then shows transcodingDisabled',
+      { targetStream: TargetStream.AUTO, initialStream: AvailableStreams.SECONDARY, reopened: [AvailableStreams.PRIMARY] },
+    ],
+  ])('%s', async (_name, { targetStream, initialStream, reopened }) => {
+    const cc = new CameraConnection({
+      ...TEST_CONFIG,
+      targetStream,
+      initialStream,
+      initialPosition: ARCHIVE_MS,
+      mediaStreams: H264_BOTH,
+    });
+    const errors = vi.fn();
+    cc.on('error', errors);
+    await vi.advanceTimersByTimeAsync(0);
+
+    for (let i = 0; i <= reopened.length; i++) {
+      expect(errors).not.toHaveBeenCalled();
+      await connectTranscoded(getMock(i));
+    }
+
+    expect(mockState.instances.slice(1).map((p) => p.signalingUrl)).toEqual(
+      reopened.map((stream) => `wss://example.com/webrtc?stream=${stream}`),
+    );
+    expect(errors).toHaveBeenCalledWith(ConnectionError.transcodingDisabled);
+    expect(cc.unsupportedCodec).toBe(ConnectionError.transcodingDisabled);
+    expect(cc.state).toBe(PeerState.failed);
+  });
+
+  it('shows transcodingDisabled when a HIGH upgrade of the footage needs transcoding', async () => {
+    const { cc, lowPcw } = await setupWithLowConnected({
+      ...TEST_CONFIG,
+      targetStream: TargetStream.HIGH,
+      initialStream: AvailableStreams.SECONDARY,
+      initialPosition: ARCHIVE_MS,
+      mediaStreams: H264_BOTH,
+    });
+    const errors = vi.fn();
+    cc.on('error', errors);
+
+    cc.requestHighRes();
+    await vi.advanceTimersByTimeAsync(0);
+    await connectTranscoded(getMock(1));
+
+    expect(errors).toHaveBeenCalledWith(ConnectionError.transcodingDisabled);
+    expect(lowPcw.disposed).toBe(true);
+    expect(getMock(1).disposed).toBe(true);
+    expect(mockState.instances).toHaveLength(2);
+  });
+
+  it('keeps an AUTO tile on its base when the upgrade footage needs transcoding, until a user seek', async () => {
+    const { cc, lowPcw } = await setupWithLowConnected({
+      ...TEST_CONFIG,
+      targetStream: TargetStream.AUTO,
+      initialStream: AvailableStreams.SECONDARY,
+      initialPosition: ARCHIVE_MS,
+      mediaStreams: H264_BOTH,
+    });
+    const failed = vi.fn();
+    const errors = vi.fn();
+    cc.on('upgradefailed', failed);
+    cc.on('error', errors);
+
+    cc.requestHighRes();
+    await vi.advanceTimersByTimeAsync(0);
+    await connectTranscoded(getMock(1));
+    cc.requestHighRes();
+    await vi.advanceTimersByTimeAsync(0);
+
+    // Not a link failure: RADASS would back off from every upgrade.
+    expect(failed).not.toHaveBeenCalled();
+    expect(errors).not.toHaveBeenCalled();
+    expect(getMock(1).disposed).toBe(true);
+    expect(lowPcw.disposed).toBe(false);
+    expect(mockState.instances).toHaveLength(2);
+    expect(cc.canAutoUpgrade).toBe(false);
+
+    cc.updatePosition(ARCHIVE_MS + 60_000);
+
+    expect(cc.canAutoUpgrade).toBe(true);
+  });
+
+  it.each<[string, { offsetMs: number; pcs: number; stream: AvailableStreams }]>([
+    [
+      'keeps the stream a refused offer moved AUTO to for a seek to the same footage',
+      { offsetMs: 500, pcs: 2, stream: AvailableStreams.PRIMARY },
+    ],
+    [
+      'chooses the target stream again for a seek to other footage',
+      { offsetMs: 60_000, pcs: 3, stream: AvailableStreams.SECONDARY },
+    ],
+  ])('%s', async (_name, { offsetMs, pcs, stream }) => {
+    const cc = new CameraConnection({
+      ...TEST_CONFIG,
+      targetStream: TargetStream.AUTO,
+      initialStream: AvailableStreams.SECONDARY,
+      initialPosition: ARCHIVE_MS,
+      mediaStreams: H264_BOTH,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    await connectTranscoded(getMock(0));
+    getMock(1).simulateStateChange(PeerState.connected);
+    await vi.advanceTimersByTimeAsync(0);
+
+    cc.updatePosition(ARCHIVE_MS + offsetMs);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(mockState.instances).toHaveLength(pcs);
+    expect(getMock(pcs - 1).signalingUrl).toContain(`stream=${stream}`);
+    expect(cc.unsupportedCodec).toBeNull();
+  });
+
+  it('opens the LOW stream when LOW is chosen after a refused offer moved AUTO off it', async () => {
+    const cc = new CameraConnection({
+      ...TEST_CONFIG,
+      targetStream: TargetStream.AUTO,
+      initialStream: AvailableStreams.SECONDARY,
+      initialPosition: ARCHIVE_MS,
+      mediaStreams: H264_BOTH,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    await connectTranscoded(getMock(0));
+    getMock(1).simulateStateChange(PeerState.connected);
+    await vi.advanceTimersByTimeAsync(0);
+
+    cc.targetStream = TargetStream.LOW;
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(getMock(1).disposed).toBe(true);
+    expect(mockState.instances).toHaveLength(3);
+    expect(getMock(2).signalingUrl).toContain(`stream=${AvailableStreams.SECONDARY}`);
+  });
+
+  it('falls back to MSE for an H.265 base that is transcoded in archive', async () => {
+    const cc = new CameraConnection({
+      ...TEST_CONFIG,
+      targetStream: TargetStream.AUTO,
+      initialStream: AvailableStreams.SECONDARY,
+      initialPosition: ARCHIVE_MS,
+      mediaStreams: [
+        { codec: KnownCodec.H265, encoderIndex: AvailableStreams.PRIMARY },
+        { codec: KnownCodec.H265, encoderIndex: AvailableStreams.SECONDARY },
+      ],
+    });
+    const mseFallback = vi.fn();
+    cc.on('msefallback', mseFallback);
+    await vi.advanceTimersByTimeAsync(0);
+
+    await connectTranscoded(getMock(0));
+
+    expect(mseFallback).toHaveBeenCalledOnce();
+    expect(cc.unsupportedCodec).toBeNull();
   });
 
   it('reconnects on the playable stream once the target allows it again', async () => {

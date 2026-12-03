@@ -197,6 +197,11 @@ const HIGH_RES_RETRY: RetryConfig = {
 /** Quality metrics polling interval (milliseconds). */
 const QUALITY_POLL_MS = 1_000;
 
+const SAME_FOOTAGE_MS = 1_000;
+
+const otherStream = (stream: AvailableStreams): AvailableStreams =>
+  stream === AvailableStreams.PRIMARY ? AvailableStreams.SECONDARY : AvailableStreams.PRIMARY;
+
 // ─── CameraConnection ──────────────────────────────────────────────────────
 
 /**
@@ -239,7 +244,7 @@ export class CameraConnection extends Disposable {
   /** The stream index used for the always-on base connection. */
   private baseStream: AvailableStreams;
   /** The stream index used for the on-demand upgrade connection. */
-  private readonly upgradeStream: AvailableStreams;
+  private upgradeStream: AvailableStreams;
 
   // ── Retry abort controllers (one per connect* call) ───────────────────
   private baseRetryAc: AbortController | null = null;
@@ -290,8 +295,16 @@ export class CameraConnection extends Disposable {
   private mseRenderer: MseRenderer | null = null;
   private _deliveryMethod: DeliveryMethod = 'srtp';
 
-  /** Set while the target stream's codec needs server transcoding; no PC is built until the target changes. */
+  /** Set while the target stream's codec needs server transcoding; no PC is built until a user seek or target change. */
   private _unsupportedCodec: ConnectionError | null = null;
+  /** A transcoded archive offer moved the base off the stream its target picks. */
+  private _onCodecFallback = false;
+  /** The base already moved off a transcoded offer since it last streamed; a second one blocks. */
+  private _codecSwapTried = false;
+  /** The upgrade stream needs transcoding at this footage; not requested again until a user seek or target change. */
+  private _upgradeNeedsTranscoding = false;
+  /** Where an archive offer was last refused: the same footage gives the same offer, so a seek back there keeps the choice. */
+  private _refusedAtMs: number | null = null;
 
   // ── Metadata state ────────────────────────────────────────────────
   private _metadataEnabled = true;
@@ -396,7 +409,7 @@ export class CameraConnection extends Disposable {
       }
     }
 
-    this._unsupportedCodec = unsupportedCodecError(this.baseStream, config.mediaStreams);
+    this._unsupportedCodec = this.liveCodecError(this.baseStream);
     if (this._unsupportedCodec) {
       this._state = PeerState.failed;
     }
@@ -487,13 +500,14 @@ export class CameraConnection extends Disposable {
   set targetStream(target: TargetStream) {
     if (this.config.targetStream === target) return;
     this.config.targetStream = target;
+    this.forgetRefusedOffers();
 
     const stream = resolveInitialStream(
       target,
       this.config.availableStreams,
       this.config.mediaStreams,
     );
-    const unsupported = unsupportedCodecError(stream, this.config.mediaStreams);
+    const unsupported = this.liveCodecError(stream);
     if (unsupported) {
       this.blockUnsupportedCodec(unsupported);
       return;
@@ -506,10 +520,11 @@ export class CameraConnection extends Disposable {
     }
     if (this._unsupportedCodec) {
       this._unsupportedCodec = null;
-      this.baseStream =
+      this.setBaseStream(
         this._deliveryMethod === 'mse' && this.mseCanUsePrimary(target)
           ? AvailableStreams.PRIMARY
-          : stream;
+          : stream,
+      );
       this.updateState(PeerState.connecting);
       this.connectBase();
       return;
@@ -519,6 +534,12 @@ export class CameraConnection extends Disposable {
     // must be reconnected with the appropriate stream.
     if (this._deliveryMethod === 'mse') {
       this.reconnectBaseForTarget(target);
+      return;
+    }
+
+    // HIGH upgrades from any base; in archive a transcoded offer may have moved the base off LOW's or AUTO's stream.
+    if (this.currentPosition && target !== TargetStream.HIGH && this.baseStream !== stream) {
+      this.rebuildBase(stream);
       return;
     }
 
@@ -538,7 +559,7 @@ export class CameraConnection extends Disposable {
 
   /** Whether the quality optimizer can auto-promote this connection to PRIMARY. */
   get canAutoUpgrade(): boolean {
-    return this.config.canAutoUpgrade ?? true;
+    return (this.config.canAutoUpgrade ?? true) && !this._upgradeNeedsTranscoding;
   }
 
   /** The current media delivery method (srtp or mse). */
@@ -691,6 +712,7 @@ export class CameraConnection extends Disposable {
     if (!this.config.availableStreams.includes(AvailableStreams.PRIMARY)) return;
     // Viewport-forced HIGH reaches here in Auto: never open a PRIMARY the server must transcode (CLOUD-19169).
     if (unsupportedCodecError(AvailableStreams.PRIMARY, this.config.mediaStreams)) return;
+    if (this._upgradeNeedsTranscoding) return;
     if (this._isUpgraded) {
       // High is wanted again: a Low switch that waits for its base is dropped.
       this.cancelLowSwap();
@@ -879,9 +901,14 @@ export class CameraConnection extends Disposable {
     // User's seek is authoritative; clear so dcopen-resync doesn't override it.
     this.latestServerTimestampMs = undefined;
     if (origin === 'user') this.lastUserSeekAt = performance.now();
+    const flip = wasLive !== willBeLive;
+    const chooseAgain = (origin === 'user' || flip) && this.choosesStreamsAgainAt(positionMs, flip);
+    if (origin === 'user' || flip) this._upgradeNeedsTranscoding = false;
+    if (chooseAgain) this.chooseStreamsAgain();
     // A live flip leaves the terminal span, whatever its origin.
-    if (origin === 'user' || wasLive !== willBeLive) this.resetRoleBudgets();
-    if (wasLive !== willBeLive) {
+    if (origin === 'user' || flip) this.resetRoleBudgets();
+    if (chooseAgain) return;
+    if (flip) {
       this.reconnectForPlaybackChange();
       return;
     }
@@ -891,6 +918,12 @@ export class CameraConnection extends Disposable {
     // halt the stream (CLOUD-18232).
     if (willBeLive) return;
     this.forEachPc((pcw) => this.sendGuardedSeek(pcw, fromMs, positionMs));
+  }
+
+  /** Where a blocked connection reopens if the next target change unblocks it; nothing reconnects now. */
+  setResumePosition(positionMs: number): void {
+    this.currentPosition = positionMs;
+    this.latestServerTimestampMs = undefined;
   }
 
   /** DC seek that arms the PC's guard, so frames the server sent before the seek do not count as the new position. */
@@ -1234,6 +1267,7 @@ export class CameraConnection extends Disposable {
         }
       }),
       pcw.on('timestamp', (detail) => {
+        this._codecSwapTried = false;
         // Check every timestamp, also while hidden, so the guard sees this PC's whole stream.
         const fresh =
           typeof detail.timestampMs === 'number' && this.acceptTimestamp(pcw, detail.timestampMs);
@@ -1276,6 +1310,7 @@ export class CameraConnection extends Disposable {
       }),
       pcw.on('cannotdecrypt', (detail) => this.emit('cannotdecrypt', detail)),
       pcw.on('transcoding', (detail) => {
+        if (detail.video && this.refuseTranscodedFootage('base', pcw)) return;
         if (detail.video && this.blockTranscodedNativeStream(pcw)) return;
         if (detail.video && this.shouldFallbackToMse()) {
           this.reconnectWithMse();
@@ -1289,6 +1324,7 @@ export class CameraConnection extends Disposable {
     // Replay stored transcoding detail (arrives during signaling, before
     // ICE connects and before setBasePc is called — same pattern as
     // activeStream and deliveryMethod replay).
+    if (pcw.transcoding?.video && this.refuseTranscodedFootage('base', pcw)) return;
     if (pcw.transcoding?.video && this.blockTranscodedNativeStream(pcw)) return;
     if (pcw.transcoding?.video && this.shouldFallbackToMse()) {
       this.reconnectWithMse();
@@ -1620,10 +1656,16 @@ export class CameraConnection extends Disposable {
         this.emit('metadata', detail);
       }),
       pcw.on('cannotdecrypt', (detail) => this.emit('cannotdecrypt', detail)),
+      pcw.on('transcoding', (detail) => {
+        if (detail.video) this.refuseTranscodedFootage('upgrade', pcw);
+      }),
       pcw.on('datachannel', (data) => {
         this.emit('datachannel', data);
       }),
     );
+
+    // Before its stored track is shown: the offer came during signaling.
+    if (pcw.transcoding?.video && this.refuseTranscodedFootage('upgrade', pcw)) return;
 
     // Replay stored track if it was received before listeners were added.
     if (pcw.activeStream) {
@@ -2164,9 +2206,105 @@ export class CameraConnection extends Disposable {
     );
   }
 
-  /** Stop streaming and report `error` until a target with a playable codec is set. */
+  /** Live codecs are the camera's current ones; archive footage may have been recorded with others. */
+  private liveCodecError(stream: AvailableStreams): ConnectionError | null {
+    return this.currentPosition ? null : unsupportedCodecError(stream, this.config.mediaStreams);
+  }
+
+  private preferredBaseStream(): AvailableStreams {
+    if (this._deliveryMethod === 'mse' && this.mseCanUsePrimary(this.targetStream)) {
+      return AvailableStreams.PRIMARY;
+    }
+    return resolveInitialStream(this.targetStream, this.config.availableStreams, this.config.mediaStreams);
+  }
+
+  private setBaseStream(stream: AvailableStreams): void {
+    this.baseStream = stream;
+    this.upgradeStream = otherStream(stream);
+  }
+
+  /** Open the base on `stream` where playback is now; the upgrade goes, RADASS asks for it again. */
+  private rebuildBase(stream: AvailableStreams): void {
+    if (this.currentPosition && this.latestServerTimestampMs) {
+      this.currentPosition = this.latestServerTimestampMs;
+      this.latestServerTimestampMs = undefined;
+    }
+    this.setBaseStream(stream);
+    this.disposeUpgradeInternal();
+    this.disposeBaseInternal();
+    this.updateState(PeerState.connecting);
+    this.connectBase();
+  }
+
+  private forgetRefusedOffers(): void {
+    this._onCodecFallback = false;
+    this._codecSwapTried = false;
+    this._upgradeNeedsTranscoding = false;
+    this._refusedAtMs = null;
+  }
+
+  private choosesStreamsAgainAt(positionMs: number, flip: boolean): boolean {
+    // Live has the camera's current codecs: the live check decides again.
+    if (flip && !positionMs) return true;
+    if (!positionMs || (!this._unsupportedCodec && !this._onCodecFallback)) return false;
+    return this._refusedAtMs === null || Math.abs(positionMs - this._refusedAtMs) >= SAME_FOOTAGE_MS;
+  }
+
+  private chooseStreamsAgain(): void {
+    this._unsupportedCodec = null;
+    this.forgetRefusedOffers();
+    const stream = this.preferredBaseStream();
+    const unsupported = this.liveCodecError(stream);
+    if (unsupported) {
+      this.blockUnsupportedCodec(unsupported);
+      return;
+    }
+    if (stream !== this.baseStream) this.disposeUpgradeInternal();
+    this.setBaseStream(stream);
+    this.reconnectForPlaybackChange();
+  }
+
+  /** In archive an offer has the codec of the footage at its position, whatever the live one. */
+  private refuseTranscodedFootage(role: BudgetRole, pcw: PeerConnectionWrapper): boolean {
+    if (!this.currentPosition || this._deliveryMethod === 'mse') return false;
+    if (pcw !== (role === 'base' ? this.basePc : this.upgradePc)) return false;
+    const stream = role === 'base' ? this.baseStream : this.upgradeStream;
+    // A browser without WebRTC H.265 gets it transcoded whatever the footage: MSE delivers it natively.
+    if (this.config.mediaStreams?.find((s) => s.encoderIndex === stream)?.codec === KnownCodec.H265) return false;
+    // A user seek since its 301 rebuild moved the base: blockTranscodedNativeStream opens it there.
+    if (this.codecChangeSessions.has(pcw) && !this.codecChangeSessionOf(pcw)) return false;
+    if (role === 'base') {
+      this.refuseTranscodedBase(pcw);
+    } else if (this.targetStream === TargetStream.HIGH) {
+      this.blockUnsupportedCodec(ConnectionError.transcodingDisabled);
+    } else {
+      // Not a link failure: no backoff, and no upgrade at this footage.
+      this._upgradeNeedsTranscoding = true;
+      this.fallBackToBase();
+    }
+    return true;
+  }
+
+  private refuseTranscodedBase(pcw: PeerConnectionWrapper): void {
+    const other = otherStream(this.baseStream);
+    const target = this.targetStream;
+    const otherFitsTarget =
+      target === TargetStream.AUTO ||
+      (target === TargetStream.HIGH && other === AvailableStreams.PRIMARY);
+    if (this._codecSwapTried || !otherFitsTarget || !this.config.availableStreams.includes(other)) {
+      this.blockUnsupportedCodec(ConnectionError.transcodingDisabled);
+      return;
+    }
+    this._codecSwapTried = true;
+    this._refusedAtMs = this.pcOpenedAtMs.get(pcw) ?? this.currentPosition;
+    this.rebuildBase(other);
+    this._onCodecFallback = other !== this.preferredBaseStream();
+  }
+
+  /** Stop streaming and report `error` until a user seek or a target change could play again. */
   private blockUnsupportedCodec(error: ConnectionError): void {
     this._unsupportedCodec = error;
+    this._refusedAtMs = this.currentPosition ? (this.latestServerTimestampMs ?? this.currentPosition) : null;
     this._pendingVisibleTrack = null;
     this._pendingVisiblePcw = null;
     this.disposeUpgradeInternal();
