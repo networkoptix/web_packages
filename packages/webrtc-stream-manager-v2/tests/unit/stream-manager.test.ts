@@ -376,17 +376,20 @@ describe('StreamManager', () => {
 
   // ── 8. updatePosition() forwards to all connections ───────────────────
 
-  it('updatePosition() forwards to all connections', () => {
+  it.each<[string, { origin?: 'playback' }]>([
+    ['updatePosition() forwards a user seek to all connections', {}],
+    ['updatePosition() forwards a speed change to all connections', { origin: 'playback' }],
+  ])('%s', (_name, { origin }) => {
     StreamManager.configure(TEST_CONFIG);
     const sm = StreamManager.getInstance();
 
     sm.connect(makeUrlConfig('sys1', 'cam1'));
     sm.connect(makeUrlConfig('sys1', 'cam2'));
 
-    sm.updatePosition(5000);
+    sm.updatePosition(5000, origin);
 
-    expect(getMock(0).updatePosition).toHaveBeenCalledWith(5000);
-    expect(getMock(1).updatePosition).toHaveBeenCalledWith(5000);
+    expect(getMock(0).updatePosition).toHaveBeenCalledWith(5000, origin);
+    expect(getMock(1).updatePosition).toHaveBeenCalledWith(5000, origin);
   });
 
   it.each([undefined, 0])(
@@ -399,7 +402,7 @@ describe('StreamManager', () => {
 
       sm.updatePosition(position);
 
-      expect(getMock(0).updatePosition).toHaveBeenCalledWith(0);
+      expect(getMock(0).updatePosition).toHaveBeenCalledWith(0, undefined);
     }
   );
 

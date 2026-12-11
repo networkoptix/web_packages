@@ -2,7 +2,7 @@
 
 import { Observable, BehaviorSubject, Subject, takeUntil, of } from 'rxjs';
 import { StreamManager, type StreamManagerConfig } from '../core/stream-manager';
-import type { CameraConnection, TerminalStateDetail } from '../core/camera-connection';
+import type { CameraConnection, PositionOrigin, TerminalStateDetail } from '../core/camera-connection';
 import {
   type WebRtcUrlConfig,
   AvailableStreams,
@@ -225,11 +225,11 @@ export class WebRTCStreamManager {
    * Update playback position for all cameras.
    * @param position - Position in milliseconds. Defaults to 0 (live).
    */
-  static updatePosition(position = 0): void {
+  static updatePosition(position = 0, origin?: PositionOrigin): void {
     const rounded = Math.round(position);
     WebRTCStreamManager.position = rounded;
     if (WebRTCStreamManager._configured) {
-      StreamManager.getInstance().updatePosition(rounded);
+      StreamManager.getInstance().updatePosition(rounded, origin);
     }
   }
 
@@ -436,6 +436,11 @@ export class WebRTCStreamManager {
   /** The error reported instead of playing, while the target stream's codec needs server transcoding. */
   get unsupportedCodec(): ConnectionError | null {
     return this._connection.unsupportedCodec;
+  }
+
+  /** Whether the footage at the position was offered transcoded on `stream`, which this connection then refused. */
+  footageRefused(stream: AvailableStreams): boolean {
+    return this._connection.footageRefused(stream);
   }
 
   /**

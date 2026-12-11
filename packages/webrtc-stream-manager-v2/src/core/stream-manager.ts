@@ -4,6 +4,7 @@ import { Disposable } from './disposable';
 import {
   CameraConnection,
   type CameraConnectionConfig,
+  type PositionOrigin,
 } from './camera-connection';
 import { MediaFetchSession } from './media-fetch-session';
 import type { RetryConfig } from '../strategies/retry-policy';
@@ -494,12 +495,12 @@ export class StreamManager extends Disposable {
    *   means live; both propagate to connections as 0 so they can detect a
    *   live↔archive boundary flip and reconnect when needed.
    */
-  updatePosition(positionMs?: number): void {
+  updatePosition(positionMs?: number, origin?: PositionOrigin): void {
     this.throwIfDisposed();
     this._currentPosition = positionMs;
     const perConnection = positionMs ?? 0;
     this.forEachConnection((connection) => {
-      connection.updatePosition(perConnection);
+      connection.updatePosition(perConnection, origin);
     });
   }
 

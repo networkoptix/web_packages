@@ -37,8 +37,11 @@ import {
 
 // ─── Config ─────────────────────────────────────────────────────────────────
 
-/** Who moved the position: the user, or the app re-syncing a camera to the timeline. */
-export type PositionOrigin = 'user' | 'resync';
+/**
+ * Who moved the position: the user, the app re-syncing a camera to the timeline,
+ * or playback going on (a speed change, or a resume after a pause, stepping or reverse).
+ */
+export type PositionOrigin = 'user' | 'resync' | 'playback';
 
 /** Why a role cannot play at a position. */
 export type TerminalCause = 'codecMismatch' | 'noMedia';
@@ -305,6 +308,8 @@ export class CameraConnection extends Disposable {
   private _upgradeNeedsTranscoding = false;
   /** Where an archive offer was last refused: the same footage gives the same offer, so a seek back there keeps the choice. */
   private _refusedAtMs: number | null = null;
+  /** The base stream that footage offered transcoded, so nothing asks for it there again. */
+  private _refusedBaseStream: AvailableStreams | null = null;
 
   // ── Metadata state ────────────────────────────────────────────────
   private _metadataEnabled = true;
@@ -555,6 +560,14 @@ export class CameraConnection extends Disposable {
   /** The error reported instead of playing, while the target stream's codec needs server transcoding. */
   get unsupportedCodec(): ConnectionError | null {
     return this._unsupportedCodec;
+  }
+
+  /** Whether the footage at the position was offered transcoded on `stream`, which this connection then refused. */
+  footageRefused(stream: AvailableStreams): boolean {
+    return (
+      stream === this._refusedBaseStream ||
+      (this._upgradeNeedsTranscoding && stream === this.upgradeStream)
+    );
   }
 
   /** Whether the quality optimizer can auto-promote this connection to PRIMARY. */
@@ -889,9 +902,8 @@ export class CameraConnection extends Disposable {
    * Seek to a playback position. Within archive (or live→live), forwards a
    * `seek` over the data channel. On a live↔archive boundary flip, performs
    * a full reconnect because the server bakes `positionMs` into the SDP at
-   * handshake time and cannot switch modes mid-stream. Both origins send the
-   * same seek; only a user seek gives the roles a new rebuild budget and
-   * ends a terminal state.
+   * handshake time and cannot switch modes mid-stream. Every origin sends the
+   * same seek; a resync keeps the roles' rebuild budgets and terminal state.
    */
   updatePosition(positionMs: number, origin: PositionOrigin = 'user'): void {
     const wasLive = !this.currentPosition;
@@ -900,13 +912,18 @@ export class CameraConnection extends Disposable {
     this.currentPosition = positionMs;
     // User's seek is authoritative; clear so dcopen-resync doesn't override it.
     this.latestServerTimestampMs = undefined;
-    if (origin === 'user') this.lastUserSeekAt = performance.now();
+    const userAction = origin !== 'resync';
+    if (userAction) this.lastUserSeekAt = performance.now();
     const flip = wasLive !== willBeLive;
-    const chooseAgain = (origin === 'user' || flip) && this.choosesStreamsAgainAt(positionMs, flip);
-    if (origin === 'user' || flip) this._upgradeNeedsTranscoding = false;
+    // Paused, it stays on its footage while reverse or stepping shows other footage elsewhere.
+    const leftPausedFootage =
+      origin === 'playback' && this.isPaused && Math.abs(positionMs - fromMs) >= SAME_FOOTAGE_MS;
+    const otherFootage = origin === 'user' || flip || leftPausedFootage;
+    const chooseAgain = otherFootage && this.choosesStreamsAgainAt(positionMs, flip);
+    if (otherFootage) this._upgradeNeedsTranscoding = false;
     if (chooseAgain) this.chooseStreamsAgain();
     // A live flip leaves the terminal span, whatever its origin.
-    if (origin === 'user' || flip) this.resetRoleBudgets();
+    if (userAction || flip) this.resetRoleBudgets();
     if (chooseAgain) return;
     if (flip) {
       this.reconnectForPlaybackChange();
@@ -1038,7 +1055,7 @@ export class CameraConnection extends Disposable {
     if (speed === this.currentSpeed) return;
     this.currentSpeed = speed;
     // A terminal base stays down until a user action; its next session opens at this speed.
-    if (!this.currentPosition || this._terminalState) return;
+    if (!this.currentPosition || this._terminalState || this._unsupportedCodec) return;
     this.reconnectForPlaybackChange();
   }
 
@@ -2241,6 +2258,7 @@ export class CameraConnection extends Disposable {
     this._codecSwapTried = false;
     this._upgradeNeedsTranscoding = false;
     this._refusedAtMs = null;
+    this._refusedBaseStream = null;
   }
 
   private choosesStreamsAgainAt(positionMs: number, flip: boolean): boolean {
@@ -2273,6 +2291,16 @@ export class CameraConnection extends Disposable {
     if (this.config.mediaStreams?.find((s) => s.encoderIndex === stream)?.codec === KnownCodec.H265) return false;
     // A user seek since its 301 rebuild moved the base: blockTranscodedNativeStream opens it there.
     if (this.codecChangeSessions.has(pcw) && !this.codecChangeSessionOf(pcw)) return false;
+    // The offer has the codec of where the session opened; a seek during the handshake moved off that footage.
+    if (this.movedSinceOpened(pcw)) {
+      if (role === 'base') {
+        this.chooseStreamsAgain();
+      } else {
+        this.disposeUpgradeInternal();
+        this.connectUpgrade();
+      }
+      return true;
+    }
     if (role === 'base') {
       this.refuseTranscodedBase(pcw);
     } else if (this.targetStream === TargetStream.HIGH) {
@@ -2283,6 +2311,15 @@ export class CameraConnection extends Disposable {
       this.fallBackToBase();
     }
     return true;
+  }
+
+  private movedSinceOpened(pcw: PeerConnectionWrapper): boolean {
+    const openedAtMs = this.pcOpenedAtMs.get(pcw);
+    return (
+      !this.codecChangeSessions.has(pcw) &&
+      openedAtMs !== undefined &&
+      Math.abs(this.currentPosition - openedAtMs) >= SAME_FOOTAGE_MS
+    );
   }
 
   private refuseTranscodedBase(pcw: PeerConnectionWrapper): void {
@@ -2297,6 +2334,7 @@ export class CameraConnection extends Disposable {
     }
     this._codecSwapTried = true;
     this._refusedAtMs = this.pcOpenedAtMs.get(pcw) ?? this.currentPosition;
+    this._refusedBaseStream = this.baseStream;
     this.rebuildBase(other);
     this._onCodecFallback = other !== this.preferredBaseStream();
   }

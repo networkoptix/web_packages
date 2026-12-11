@@ -3233,10 +3233,56 @@ describe('CameraConnection codec that needs transcoding', () => {
     expect(lowPcw.disposed).toBe(false);
     expect(mockState.instances).toHaveLength(2);
     expect(cc.canAutoUpgrade).toBe(false);
+    expect(cc.footageRefused(AvailableStreams.PRIMARY)).toBe(true);
 
     cc.updatePosition(ARCHIVE_MS + 60_000);
 
     expect(cc.canAutoUpgrade).toBe(true);
+    expect(cc.footageRefused(AvailableStreams.PRIMARY)).toBe(false);
+  });
+
+  it.each<[string, { paused: boolean; offsetMs: number; upgrades: boolean }]>([
+    ['keeps an AUTO tile off the refused upgrade through a speed change', { paused: false, offsetMs: 60_000, upgrades: false }],
+    ['tries the upgrade again where playback resumes a paused tile on other footage', { paused: true, offsetMs: 60_000, upgrades: true }],
+    ['keeps the upgrade refused where playback resumes a paused tile on that footage', { paused: true, offsetMs: 500, upgrades: false }],
+  ])('%s', async (_name, { paused, offsetMs, upgrades }) => {
+    const { cc } = await setupWithLowConnected({
+      ...TEST_CONFIG,
+      targetStream: TargetStream.AUTO,
+      initialStream: AvailableStreams.SECONDARY,
+      initialPosition: ARCHIVE_MS,
+      mediaStreams: H264_BOTH,
+    });
+    cc.requestHighRes();
+    await vi.advanceTimersByTimeAsync(0);
+    await connectTranscoded(getMock(1));
+    if (paused) cc.sendPause();
+
+    cc.updatePosition(ARCHIVE_MS + offsetMs, 'playback');
+
+    expect(cc.canAutoUpgrade).toBe(upgrades);
+  });
+
+  it('reports the base stream the footage refused while the other plays, until a seek to other footage', async () => {
+    const cc = new CameraConnection({
+      ...TEST_CONFIG,
+      targetStream: TargetStream.AUTO,
+      initialStream: AvailableStreams.SECONDARY,
+      initialPosition: ARCHIVE_MS,
+      mediaStreams: H264_BOTH,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    await connectTranscoded(getMock(0));
+    getMock(1).simulateStateChange(PeerState.connected);
+    await vi.advanceTimersByTimeAsync(0);
+    getMock(1).simulateTimestamp({ timestampMs: ARCHIVE_MS + 1_000 });
+
+    expect(cc.footageRefused(AvailableStreams.SECONDARY)).toBe(true);
+    expect(cc.footageRefused(AvailableStreams.PRIMARY)).toBe(false);
+
+    cc.updatePosition(ARCHIVE_MS + 60_000);
+
+    expect(cc.footageRefused(AvailableStreams.SECONDARY)).toBe(false);
   });
 
   it.each<[string, { offsetMs: number; pcs: number; stream: AvailableStreams }]>([
@@ -3267,6 +3313,126 @@ describe('CameraConnection codec that needs transcoding', () => {
     expect(mockState.instances).toHaveLength(pcs);
     expect(getMock(pcs - 1).signalingUrl).toContain(`stream=${stream}`);
     expect(cc.unsupportedCodec).toBeNull();
+  });
+
+  it.each<[string, { offsetMs: number; pcs: number; unsupported: ConnectionError | null }]>([
+    [
+      'refuses an offer when a seek during the handshake stayed on that footage',
+      { offsetMs: 500, pcs: 1, unsupported: ConnectionError.transcodingDisabled },
+    ],
+    [
+      'opens again where a seek during the handshake went instead of refusing that footage',
+      { offsetMs: 60_000, pcs: 2, unsupported: null },
+    ],
+  ])('%s', async (_name, { offsetMs, pcs, unsupported }) => {
+    const signalingUrl = vi.fn((stream: AvailableStreams) => `wss://example.com/webrtc?stream=${stream}`);
+    const cc = new CameraConnection({
+      ...TEST_CONFIG,
+      signalingUrl,
+      targetStream: TargetStream.LOW,
+      initialStream: AvailableStreams.SECONDARY,
+      initialPosition: ARCHIVE_MS,
+      mediaStreams: H264_BOTH,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+
+    cc.updatePosition(ARCHIVE_MS + offsetMs);
+    await connectTranscoded(getMock(0));
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(mockState.instances).toHaveLength(pcs);
+    expect(signalingUrl.mock.lastCall?.[3]).toBe(pcs > 1 ? ARCHIVE_MS + offsetMs : ARCHIVE_MS);
+    expect(cc.unsupportedCodec).toBe(unsupported);
+  });
+
+  it('opens the upgrade again where a seek during its handshake went', async () => {
+    const { cc, lowPcw } = await setupWithLowConnected({
+      ...TEST_CONFIG,
+      targetStream: TargetStream.AUTO,
+      initialStream: AvailableStreams.SECONDARY,
+      initialPosition: ARCHIVE_MS,
+      mediaStreams: H264_BOTH,
+    });
+
+    cc.requestHighRes();
+    await vi.advanceTimersByTimeAsync(0);
+    cc.updatePosition(ARCHIVE_MS + 60_000);
+    await connectTranscoded(getMock(1));
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(getMock(1).disposed).toBe(true);
+    expect(lowPcw.disposed).toBe(false);
+    expect(mockState.instances).toHaveLength(3);
+    expect(getMock(2).signalingUrl).toContain(`stream=${AvailableStreams.PRIMARY}`);
+    expect(cc.canAutoUpgrade).toBe(true);
+  });
+
+  /** A move to `offsetMs` past the footage; `paused` as during stepping or reverse. */
+  type PlaybackMove = { origin: 'user' | 'playback'; paused?: boolean; offsetMs?: number };
+
+  it.each<[string, PlaybackMove & { stream: AvailableStreams }]>([
+    ['chooses the target stream again for a user seek before a speed change', { origin: 'user', stream: AvailableStreams.SECONDARY }],
+    ['keeps the stream a refused offer moved AUTO to through a speed change', { origin: 'playback', stream: AvailableStreams.PRIMARY }],
+    [
+      'chooses the target stream again where playback resumes a paused tile on other footage',
+      { origin: 'playback', paused: true, stream: AvailableStreams.SECONDARY },
+    ],
+    [
+      'keeps the stream a refused offer moved AUTO to where playback resumes a paused tile on that footage',
+      { origin: 'playback', paused: true, offsetMs: 500, stream: AvailableStreams.PRIMARY },
+    ],
+  ])('%s', async (_name, { origin, paused = false, offsetMs = 60_000, stream }) => {
+    const cc = new CameraConnection({
+      ...TEST_CONFIG,
+      targetStream: TargetStream.AUTO,
+      initialStream: AvailableStreams.SECONDARY,
+      initialPosition: ARCHIVE_MS,
+      mediaStreams: H264_BOTH,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    await connectTranscoded(getMock(0));
+    getMock(1).simulateStateChange(PeerState.connected);
+    await vi.advanceTimersByTimeAsync(0);
+    if (paused) cc.sendPause();
+
+    cc.updatePosition(ARCHIVE_MS + offsetMs, origin);
+    cc.updateSpeed(2);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(mockState.instances.at(-1)!.signalingUrl).toContain(`stream=${stream}`);
+    expect(cc.unsupportedCodec).toBeNull();
+  });
+
+  it.each<[string, PlaybackMove & { retries: boolean }]>([
+    ['tries a blocked footage again after a user seek with a speed change', { origin: 'user', retries: true }],
+    ['keeps a blocked footage down through a speed change', { origin: 'playback', retries: false }],
+    [
+      'tries other footage again where playback resumes a paused blocked tile',
+      { origin: 'playback', paused: true, retries: true },
+    ],
+    [
+      'keeps a blocked footage down where playback resumes a paused tile on it',
+      { origin: 'playback', paused: true, offsetMs: 500, retries: false },
+    ],
+  ])('%s', async (_name, { origin, paused = false, offsetMs = 60_000, retries }) => {
+    const cc = new CameraConnection({
+      ...TEST_CONFIG,
+      targetStream: TargetStream.LOW,
+      initialStream: AvailableStreams.SECONDARY,
+      initialPosition: ARCHIVE_MS,
+      mediaStreams: H264_BOTH,
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    await connectTranscoded(getMock(0));
+    if (paused) cc.sendPause();
+
+    cc.updatePosition(ARCHIVE_MS + offsetMs, origin);
+    cc.updateSpeed(2);
+    await vi.advanceTimersByTimeAsync(0);
+
+    expect(mockState.instances.length > 1).toBe(retries);
+    expect(cc.unsupportedCodec).toBe(retries ? null : ConnectionError.transcodingDisabled);
+    expect(cc.state).toBe(retries ? PeerState.connecting : PeerState.failed);
   });
 
   it('opens the LOW stream when LOW is chosen after a refused offer moved AUTO off it', async () => {

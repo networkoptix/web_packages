@@ -16,7 +16,7 @@ export { StreamManager } from './core/stream-manager';
 
 // Core config interfaces (re-exported for consumer convenience)
 export type { StreamManagerConfig, FetchSessionOptions } from './core/stream-manager';
-export type { CameraConnectionConfig } from './core/camera-connection';
+export type { CameraConnectionConfig, PositionOrigin } from './core/camera-connection';
 export type { MediaFetchSessionConfig } from './core/media-fetch-session';
 
 // Prev-frame stepping pipeline
