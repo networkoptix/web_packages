@@ -1116,9 +1116,14 @@ export class CameraConnection extends Disposable {
     this.reconnectBaseForMetadata();
   }
 
-  /** Set the video element used for viewport-based focus tracking. */
+  /** Add a video element for viewport-based focus tracking. The most focused element is measured. */
   setVideoElement(el: HTMLVideoElement): void {
     this.qualityMonitor.setVideoElement(el);
+  }
+
+  /** Stop using `el` for focus tracking, e.g. when its tile leaves (CLOUD-18785). */
+  removeVideoElement(el: HTMLVideoElement): void {
+    this.qualityMonitor.removeVideoElement(el);
   }
 
   /** Return a synchronous quality snapshot for the global optimizer. */

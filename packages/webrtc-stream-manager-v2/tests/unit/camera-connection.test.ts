@@ -918,6 +918,16 @@ describe('CameraConnection', () => {
     expect(spy).toHaveBeenCalledWith(el);
   });
 
+  it('removeVideoElement() passes element to QualityMonitor', async () => {
+    const { cc } = await setupWithLowConnected();
+    const el = document.createElement('video');
+
+    const spy = vi.spyOn(cc.qualityMonitor, 'removeVideoElement');
+    cc.removeVideoElement(el);
+
+    expect(spy).toHaveBeenCalledWith(el);
+  });
+
   // ── 20. High-res failure during connect (never got track) ──────────
 
   it('high-res failure during connect falls back silently (no state flicker)', async () => {

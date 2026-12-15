@@ -1,6 +1,6 @@
 // Copyright 2018-present Network Optix, Inc. Licensed under MPL 2.0: www.mozilla.org/MPL/2.0/
 
-import { Observable, BehaviorSubject, Subject, takeUntil, of } from 'rxjs';
+import { Observable, BehaviorSubject, Subject, takeUntil, of, finalize } from 'rxjs';
 import { StreamManager, type StreamManagerConfig } from '../core/stream-manager';
 import type { CameraConnection, PositionOrigin, TerminalStateDetail } from '../core/camera-connection';
 import {
@@ -180,7 +180,14 @@ export class WebRTCStreamManager {
     const connection = manager.connect(config, videoElement ?? undefined);
     const instance = new WebRTCStreamManager(connection);
 
-    return instance._mediaStream$;
+    if (!videoElement) {
+      return instance._mediaStream$;
+    }
+    // Other tiles of the camera can keep the connection open after this one leaves,
+    // so release its element, as v1 does on unsubscribe (CLOUD-18785).
+    return instance._mediaStream$.pipe(
+      finalize(() => connection.removeVideoElement(videoElement)),
+    );
   }
 
   /**

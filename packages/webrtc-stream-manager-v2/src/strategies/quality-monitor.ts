@@ -51,7 +51,17 @@ export class QualityMonitor extends Disposable {
 
   // ── Focus state ─────────────────────────────────────────────────────────
   private currentFocus = 0;
-  private videoElement: HTMLVideoElement | undefined;
+  /**
+   * Video elements that show this connection, with the number of times each was set.
+   * Several tiles of one camera share one connection. Map iteration order is
+   * insertion order, so the last key is the element that was set last.
+   */
+  private readonly videoElements = new Map<HTMLVideoElement, number>();
+  /**
+   * The element with the highest focus, chosen in {@link updateFocus}. Cached so
+   * that the getters read one element per tick and not every tile.
+   */
+  private measuredElement: HTMLVideoElement | undefined;
 
   // ── Stall-detection state ───────────────────────────────────────────────
   private lastBytes: number | undefined;
@@ -99,18 +109,84 @@ export class QualityMonitor extends Disposable {
     };
   }
 
-  /** Assign the video element used for focus tracking. */
+  /**
+   * Register a video element for focus tracking. Like v1, the registered element
+   * with the highest focus is measured. Until the next {@link updateFocus}, the
+   * element set last is measured if no element was chosen yet.
+   */
   setVideoElement(el: HTMLVideoElement): void {
-    this.videoElement = el;
+    const count = this.videoElements.get(el) ?? 0;
+    // Delete first, so the element moves to the end of the insertion order.
+    this.videoElements.delete(el);
+    this.videoElements.set(el, count + 1);
   }
 
   /**
-   * Recalculate focus from the current video element's position and size
-   * relative to the viewport.  No-op if no element has been set.
+   * Release one {@link setVideoElement} of `el`. When no set of it remains, the
+   * element is no longer measured.
+   */
+  removeVideoElement(el: HTMLVideoElement): void {
+    const count = this.videoElements.get(el);
+    if (count === undefined) return;
+    if (count > 1) {
+      this.videoElements.set(el, count - 1);
+      return;
+    }
+    this.videoElements.delete(el);
+    // Choose again now, so the getters do not read a removed tile until the next tick.
+    if (el === this.measuredElement) this.measuredElement = this.mostFocused().element;
+  }
+
+  /** The chosen element, or the element set last when none is chosen. */
+  private get videoElement(): HTMLVideoElement | undefined {
+    if (this.measuredElement) return this.measuredElement;
+    let last: HTMLVideoElement | undefined;
+    for (const el of this.videoElements.keys()) last = el;
+    return last;
+  }
+
+  /**
+   * Choose the registered element with the highest focus and store its focus.
+   * No-op if no element has been set.
    */
   updateFocus(): void {
-    if (!this.videoElement) return;
-    this.currentFocus = this.calculateFocus(this.videoElement);
+    if (this.videoElements.size === 0) return;
+    const { element, focus } = this.mostFocused();
+    this.measuredElement = element;
+    this.currentFocus = focus;
+  }
+
+  /**
+   * The on-screen element with the highest focus. On equal focus the larger
+   * element wins, then the element set later. When no on-screen element has
+   * focus above 0 (all hidden or off screen), the element set last wins, as before.
+   */
+  private mostFocused(): { element: HTMLVideoElement | undefined; focus: number } {
+    const { innerWidth, innerHeight } = window;
+    let best: HTMLVideoElement | undefined;
+    let bestFocus = -Infinity;
+    let bestArea = 0;
+    let last: HTMLVideoElement | undefined;
+    let lastFocus = 0;
+    for (const el of this.videoElements.keys()) {
+      const rect = el.getBoundingClientRect();
+      const focus = this.calculateFocus(rect);
+      const area = rect.width * rect.height;
+      // The focus score alone can rate a large tile just past the viewport edge
+      // above a small visible tile, so off-screen tiles cannot be chosen.
+      const onScreen =
+        rect.x + rect.width > 0 && rect.y + rect.height > 0 &&
+        rect.x < innerWidth && rect.y < innerHeight;
+      // Focus is capped at 5, so large tiles often tie. Then the larger tile wins.
+      if (onScreen && (focus > bestFocus || (focus === bestFocus && area >= bestArea))) {
+        best = el;
+        bestFocus = focus;
+        bestArea = area;
+      }
+      last = el;
+      lastFocus = focus;
+    }
+    return bestFocus > 0 ? { element: best, focus: bestFocus } : { element: last, focus: lastFocus };
   }
 
   /** Raw rendered height of the video element in pixels. Returns 0 if no element set. */
@@ -217,7 +293,8 @@ export class QualityMonitor extends Disposable {
   // ── Lifecycle ───────────────────────────────────────────────────────────
 
   protected override onAfterAbort(): void {
-    this.videoElement = undefined;
+    this.videoElements.clear();
+    this.measuredElement = undefined;
     this.lastBytes = undefined;
     this.lastBytesChangedAt = undefined;
   }
@@ -231,7 +308,7 @@ export class QualityMonitor extends Disposable {
   }
 
   /**
-   * Compute a focus score for `element` within the current viewport.
+   * Compute a focus score for an element rect within the current viewport.
    *
    * The algorithm mirrors the v1 `calculateElementFocus` utility:
    *
@@ -243,7 +320,7 @@ export class QualityMonitor extends Disposable {
    * 4. **Normalized** to `[0, 5]` via `raw / (upperBound / 5)`.
    */
   private calculateFocus(
-    element: HTMLVideoElement,
+    rect: DOMRect,
     upperBound: number = FOCUS_UPPER_BOUND,
   ): number {
     const { innerHeight, innerWidth } = window;
@@ -254,7 +331,7 @@ export class QualityMonitor extends Disposable {
       height = yMid,
       y = yMid,
       x = xMid,
-    } = element?.getBoundingClientRect() ?? {};
+    } = rect;
 
     // --- position score ---
     const centerX = x + width / 2;

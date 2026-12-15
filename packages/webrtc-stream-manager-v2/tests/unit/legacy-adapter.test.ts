@@ -66,6 +66,7 @@ const { mockState, MockStreamManager, MockCameraConnection } = vi.hoisted(() => 
     unsupportedCodec: string | null = null;
     getPlayingCodec = vi.fn().mockResolvedValue('video/H265');
     setVideoElement = vi.fn();
+    removeVideoElement = vi.fn();
     dispose = vi.fn().mockResolvedValue(undefined);
   }
 
@@ -259,6 +260,25 @@ describe('WebRTCStreamManager (legacy facade)', () => {
       WebRTCStreamManager.connect(urlConfig, videoEl);
 
       expect(mockState.lastConnectArgs.videoElement).toBe(videoEl);
+    });
+
+    // CLOUD-18785: a tile that leaves must not stay the element of the shared connection.
+    it('removes the videoElement from the connection when the subscriber unsubscribes', () => {
+      const videoEl = document.createElement('video');
+      const sub = WebRTCStreamManager.connect(makeUrlConfig('sys1', 'cam1'), videoEl).subscribe();
+      const connection = mockState.connections.get('sys1:cam1')!;
+      expect(connection.removeVideoElement).not.toHaveBeenCalled();
+
+      sub.unsubscribe();
+
+      expect(connection.removeVideoElement).toHaveBeenCalledTimes(1);
+      expect(connection.removeVideoElement).toHaveBeenCalledWith(videoEl);
+    });
+
+    it('does not remove a videoElement when connect() had none', () => {
+      const sub = WebRTCStreamManager.connect(makeUrlConfig('sys1', 'cam1')).subscribe();
+      sub.unsubscribe();
+      expect(mockState.connections.get('sys1:cam1')!.removeVideoElement).not.toHaveBeenCalled();
     });
 
     it('merges targetStreams into the config', () => {

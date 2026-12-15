@@ -146,6 +146,195 @@ describe('QualityMonitor', () => {
       // 960*540 / 1920*1080 = 518400 / 2073600 = 0.25
       expect(monitor.getViewportAreaFraction()).toBeCloseTo(0.25);
     });
+
+    // CLOUD-18785: several tiles of one camera share one connection.
+    describe('several video elements of one connection', () => {
+      const videoWithHeight = (height: number): HTMLVideoElement => {
+        const el = document.createElement('video');
+        vi.spyOn(el, 'getBoundingClientRect').mockReturnValue({
+          x: 0, y: 0, width: height, height,
+          top: 0, right: height, bottom: height, left: 0, toJSON: () => {},
+        });
+        return el;
+      };
+
+      it('measures the element that was set last before the first focus update', () => {
+        monitor.setVideoElement(videoWithHeight(100));
+        monitor.setVideoElement(videoWithHeight(200));
+        expect(monitor.getElementHeight()).toBe(200);
+      });
+
+      it('measures the previous element after the last one is removed, before the first focus update', () => {
+        const a = videoWithHeight(100);
+        const b = videoWithHeight(200);
+        const c = videoWithHeight(300);
+        monitor.setVideoElement(a);
+        monitor.setVideoElement(b);
+        monitor.setVideoElement(c);
+
+        monitor.removeVideoElement(c);
+
+        expect(monitor.getElementHeight()).toBe(200);
+        expect(monitor.getElementArea()).toBe(200 * 200);
+      });
+
+      it('keeps the last element when an earlier one is removed', () => {
+        const a = videoWithHeight(100);
+        const b = videoWithHeight(200);
+        monitor.setVideoElement(a);
+        monitor.setVideoElement(b);
+
+        monitor.removeVideoElement(a);
+
+        expect(monitor.getElementHeight()).toBe(200);
+      });
+
+      it('keeps an element that was set twice until it is removed twice', () => {
+        const a = videoWithHeight(100);
+        const b = videoWithHeight(200);
+        monitor.setVideoElement(a);
+        monitor.setVideoElement(b);
+        monitor.setVideoElement(b);
+
+        monitor.removeVideoElement(b);
+        expect(monitor.getElementHeight()).toBe(200);
+
+        monitor.removeVideoElement(b);
+        expect(monitor.getElementHeight()).toBe(100);
+      });
+
+      it('measures nothing after all elements are removed', () => {
+        const a = videoWithHeight(100);
+        monitor.setVideoElement(a);
+        monitor.removeVideoElement(a);
+        expect(monitor.getElementHeight()).toBe(0);
+      });
+
+      it('ignores the removal of an element that was not set', () => {
+        monitor.setVideoElement(videoWithHeight(100));
+        monitor.removeVideoElement(videoWithHeight(300));
+        expect(monitor.getElementHeight()).toBe(100);
+      });
+
+      // Like v1 (FocusTracker), the tile with the highest focus drives quality,
+      // not the tile that was set last. Viewport is 1920x1080.
+      describe('most focused element', () => {
+        const videoWithRect = (x: number, y: number, width: number, height: number): HTMLVideoElement => {
+          const el = document.createElement('video');
+          vi.spyOn(el, 'getBoundingClientRect').mockReturnValue({
+            x, y, width, height,
+            top: y, right: x + width, bottom: y + height, left: x, toJSON: () => {},
+          });
+          return el;
+        };
+        // All centered in the viewport, so only the size differs.
+        const large = (): HTMLVideoElement => videoWithRect(560, 240, 800, 600);
+        const medium = (): HTMLVideoElement => videoWithRect(660, 315, 600, 450);
+        const small = (): HTMLVideoElement => videoWithRect(860, 440, 200, 200);
+
+        it('measures the larger on-screen element, not the one set last', () => {
+          monitor.setVideoElement(large());
+          monitor.setVideoElement(small());
+
+          monitor.updateFocus();
+
+          expect(monitor.getElementHeight()).toBe(600);
+          expect(monitor.getElementArea()).toBe(800 * 600);
+          expect(monitor.getViewportAreaFraction()).toBeCloseTo((800 * 600) / (1920 * 1080));
+        });
+
+        it('prefers a small on-screen element to a large off-screen element', () => {
+          monitor.setVideoElement(small());
+          monitor.setVideoElement(videoWithRect(0, 3000, 1920, 1080));
+
+          monitor.updateFocus();
+
+          expect(monitor.getElementHeight()).toBe(200);
+          expect(monitor.snapshot().focus).toBeGreaterThan(0);
+        });
+
+        it('prefers a small on-screen element to a large element just below or right of the viewport', () => {
+          monitor.setVideoElement(small());
+          monitor.setVideoElement(videoWithRect(0, 1080, 1920, 1080));
+          monitor.setVideoElement(videoWithRect(1920, 0, 1920, 1080));
+
+          monitor.updateFocus();
+
+          expect(monitor.getElementHeight()).toBe(200);
+        });
+
+        it('measures the next most focused element after the measured one is removed', () => {
+          const a = medium();
+          const b = large();
+          const c = small();
+          monitor.setVideoElement(a);
+          monitor.setVideoElement(b);
+          monitor.setVideoElement(c);
+          monitor.updateFocus();
+          expect(monitor.getElementHeight()).toBe(600);
+
+          monitor.removeVideoElement(b);
+
+          // Right away, without waiting for the next measurement.
+          expect(monitor.getElementHeight()).toBe(450);
+          monitor.updateFocus();
+          expect(monitor.getElementHeight()).toBe(450);
+        });
+
+        it('measures the element set last when no element has focus', () => {
+          // Both are below the viewport. The first one is less far away.
+          monitor.setVideoElement(videoWithRect(0, 3000, 1920, 1080));
+          monitor.setVideoElement(videoWithRect(0, 5000, 1920, 540));
+
+          monitor.updateFocus();
+
+          expect(monitor.getElementHeight()).toBe(540);
+        });
+
+        it('measures the larger element when both reach the focus cap', () => {
+          // Same camera twice, side by side. Both tiles reach the maximum focus of 5.
+          const a = videoWithRect(0, 0, 1152, 1080);
+          const b = videoWithRect(1152, 0, 768, 1080);
+          monitor.setVideoElement(a);
+          monitor.setVideoElement(b);
+
+          monitor.updateFocus();
+
+          expect(monitor.snapshot().focus).toBe(5);
+          expect(monitor.getElementArea()).toBe(1152 * 1080);
+          expect(monitor.getViewportAreaFraction()).toBeCloseTo(0.6);
+        });
+
+        it('measures the element set last when the focus and the area are equal', () => {
+          monitor.setVideoElement(videoWithRect(560, 240, 800, 600));
+          const last = videoWithRect(560, 240, 800, 600);
+          monitor.setVideoElement(last);
+
+          monitor.updateFocus();
+          vi.mocked(last.getBoundingClientRect).mockClear();
+
+          monitor.getElementHeight();
+          expect(last.getBoundingClientRect).toHaveBeenCalledTimes(1);
+        });
+
+        it('reads only the chosen element in the getters', () => {
+          const a = large();
+          const b = small();
+          monitor.setVideoElement(a);
+          monitor.setVideoElement(b);
+          monitor.updateFocus();
+          vi.mocked(a.getBoundingClientRect).mockClear();
+          vi.mocked(b.getBoundingClientRect).mockClear();
+
+          monitor.getElementHeight();
+          monitor.getElementArea();
+          monitor.getViewportAreaFraction();
+
+          expect(a.getBoundingClientRect).toHaveBeenCalledTimes(3);
+          expect(b.getBoundingClientRect).not.toHaveBeenCalled();
+        });
+      });
+    });
   });
 
   describe('updateStats', () => {
