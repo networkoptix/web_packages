@@ -964,9 +964,9 @@ export class WebRTCStreamManager {
     /**
      * Returns currently playing stream.
      *
-     * @returns number - 0 or 1
+     * @returns number - 0 or 1 or -1
      */
-    public currentStream(): 0 | 1 {
+    public currentStream(): 0 | 1 | -1 {
         return this.stream$.value.value ?? WebRTCStreamManager.getInitialStream();
     }
 

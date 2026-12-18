@@ -168,7 +168,7 @@ export class MediaServerPeerConnection extends RTCPeerConnection {
         public reconnectionHandler: (lostConnection: boolean) => void,
         trackHandler: StreamHandler,
         private bufferHandler: BufferHandler,
-        private getCurrentStreamAndPosition: () => { stream: 0 | 1, position: number, speed: number | 'unlimited' },
+        private getCurrentStreamAndPosition: () => { stream: 0 | 1 | -1, position: number, speed: number | 'unlimited' },
         private handleDataChannelMessage: (message: string) => void,
         public updateConnectionType: (connectionType: Partial<ConnectionType>) => void,
         private logger?: Console,

@@ -132,6 +132,7 @@ export type IntRange<F extends number, T extends number> = Exclude<Enumerate<T>,
 export enum AvailableStreams {
     PRIMARY=0,
     SECONDARY=1,
+    TRANSCODED=-1
 }
 
 export enum ApiVersions {
